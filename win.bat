@@ -46,6 +46,12 @@ if /i "%~1"=="start" goto :start_env
 if /i "%~1"=="stop" goto :stop_env
 if /i "%~1"=="backup" goto :db_backup
 if /i "%~1"=="import" goto :db_import
+if /i "%~1"=="backup-remote" goto :rb_backup_push
+if /i "%~1"=="import-remote" goto :rb_restore
+if /i "%~1"=="init-remote" goto :rb_init
+if /i "%~1"=="list-remote" goto :rb_list
+if /i "%~1"=="verify-remote" goto :rb_verify
+if /i "%~1"=="prune-remote" goto :rb_prune
 if /i "%~1"=="upgrade" goto :upgrade_handoff
 
 REM ---- keep the lines above this label 100% ASCII (see :add_site).
@@ -1416,3 +1422,54 @@ if not exist "%BASE%\bin\upgrade.ps1" (
   goto :fail
 )
 powershell -NoProfile -ExecutionPolicy Bypass -File "%BASE%\bin\upgrade.ps1" -Base "%BASE%" !UP_ARGS! & exit /b !errorlevel!
+
+REM ===================== remote backup: hand off to remote-backup.sh =====================
+REM 异地备份由 remote-backup.sh（bash + rclone）实现，Windows 需 Git Bash。
+REM 把参数透传给脚本：win.bat backup-remote -> bash remote-backup.sh backup-push。
+:rb_check_bash
+where bash >nul 2>&1
+if errorlevel 1 (
+  set "MSG=[错误] 异地备份需要 Git Bash（bash 命令）。请安装 Git for Windows 并确保 bash 在 PATH 中。"
+  echo !MSG!
+  exit /b 1
+)
+if not exist "%BASE%\remote-backup.sh" (
+  set "MSG=[错误] 缺少 remote-backup.sh，请在完整的 dnmmp 目录内运行。"
+  echo !MSG!
+  exit /b 1
+)
+exit /b 0
+
+:rb_backup_push
+call :rb_check_bash || goto :fail
+bash "%BASE%\remote-backup.sh" backup-push
+exit /b !errorlevel!
+
+:rb_restore
+call :rb_check_bash || goto :fail
+if "%~2"=="" (
+  echo 用法：win.bat import-remote 远端路径（如 2026-11/lnmp-mongo_xxx-mongo.archive.gz）
+  exit /b 1
+)
+bash "%BASE%\remote-backup.sh" restore %~2
+exit /b !errorlevel!
+
+:rb_init
+call :rb_check_bash || goto :fail
+bash "%BASE%\remote-backup.sh" init
+exit /b !errorlevel!
+
+:rb_list
+call :rb_check_bash || goto :fail
+bash "%BASE%\remote-backup.sh" list
+exit /b !errorlevel!
+
+:rb_verify
+call :rb_check_bash || goto :fail
+bash "%BASE%\remote-backup.sh" verify
+exit /b !errorlevel!
+
+:rb_prune
+call :rb_check_bash || goto :fail
+bash "%BASE%\remote-backup.sh" prune
+exit /b !errorlevel!

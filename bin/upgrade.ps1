@@ -18,7 +18,7 @@ $LocalZip = $env:UP_ZIP
 
 # 升级覆盖白名单：只列程序文件与基础配置，用户数据/自定义配置不在其中
 $Files = @(
-    'install.sh', 'win.bat', 'ssl.sh', 'start.sh', 'stop.sh', 'db.sh', 'upgrade.sh',
+    'install.sh', 'win.bat', 'ssl.sh', 'start.sh', 'stop.sh', 'db.sh', 'remote-backup.sh', 'upgrade.sh',
     'os/linux.sh', 'os/macos.sh', 'bin/add-site.sh', 'bin/upgrade.ps1',
     'README.md', 'LICENSE', 'VERSION', '.gitignore', '.gitattributes',
     'etc/nginx/nginx.conf', 'etc/nginx/conf.d/default.conf',
