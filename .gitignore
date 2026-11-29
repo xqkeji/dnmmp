@@ -15,6 +15,9 @@ bin/*
 .upgrade-backup/
 data.backup-*/
 
+# 数据库逻辑备份（db.sh / win.bat backup 生成，按年-月分目录）
+backup/
+
 # 运行时数据库数据与日志（保留 .gitkeep 占位）
 data/mysql/*
 data/mongo/*

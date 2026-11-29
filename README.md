@@ -15,7 +15,7 @@ docker + nginx + mysql + mongodb + php 集成开发环境。
 
 `install.sh` 会自己判断操作系统，不需要再按系统挑脚本。
 
-脚本按「入口 + 分系统」组织：`install.sh` 是入口，负责识别系统、共用函数和部署容器；准备 Docker 的逻辑拆在 `os/linux.sh`（自动安装引擎）与 `os/macos.sh`（只检查、不安装），运行时由入口 `source` 加载，不能单独执行。发行版分派集中在 `os/linux.sh`，以后新增发行版只改这一个文件。本地 HTTPS 证书由独立的 `ssl.sh` 生成（可单独重跑），nginx 监听 443 并把 80 跳转到 443。日常启停用 `start.sh` / `stop.sh`（Windows：`win.bat start` / `win.bat stop`），只操作已安装的容器。环境程序自动升级用 `upgrade.sh`（Windows：`win.bat upgrade`），见「自动升级」。版本号以仓库根目录的 `VERSION` 文件为准。
+脚本按「入口 + 分系统」组织：`install.sh` 是入口，负责识别系统、共用函数和部署容器；准备 Docker 的逻辑拆在 `os/linux.sh`（自动安装引擎）与 `os/macos.sh`（只检查、不安装），运行时由入口 `source` 加载，不能单独执行。发行版分派集中在 `os/linux.sh`，以后新增发行版只改这一个文件。本地 HTTPS 证书由独立的 `ssl.sh` 生成（可单独重跑），nginx 监听 443 并把 80 跳转到 443。日常启停用 `start.sh` / `stop.sh`（Windows：`win.bat start` / `win.bat stop`），只操作已安装的容器。数据库备份与导入用 `db.sh`（Windows：`win.bat backup` / `win.bat import`），见「数据库备份与导入」。环境程序自动升级用 `upgrade.sh`（Windows：`win.bat upgrade`），见「自动升级」。版本号以仓库根目录的 `VERSION` 文件为准。
 
 ## install.sh 做了什么
 
@@ -188,6 +188,7 @@ nginx 通过 `fastcgi_pass 172.0.0.10:9000` 把 PHP 请求转给 xqkeji 容器�
 | `www/default/` | 站点根目录 | `/home/www/default` |
 | `code/` | 框架代码 | `/home/code` |
 | `data/mysql/`、`data/mongo/` | 数据库数据 | `/var/lib/mysql`、`/data/db` |
+| `backup/` | 数据库逻辑备份（`db.sh` 生成，按年-月分目录） | 不挂载 |
 | `log/nginx/`、`log/mysql/`、`log/mongo/`、`log/php/` | 各服务日志 | `/home/log`、`/logs` |
 | `etc/` | nginx / php / mysql / mongo 配置 | 按服务挂载 |
 
@@ -297,6 +298,27 @@ docker ps --filter network=xqkeji-net    # 查看状态
 docker logs nginx                        # 查看日志
 ```
 
+## 数据库备份与导入
+
+`db.sh`（Windows：`win.bat backup` / `win.bat import`）做数据库的**逻辑备份**（导出 SQL / archive，不是拷 `data/` 目录），压缩成单文件，按年-月分目录、按日期时间命名：
+
+```bash
+./db.sh backup                # 备份所有已安装的数据库（MySQL 未装自动跳过）
+./db.sh import backup/2026-11/2026-11-20-153012-mongo.archive.gz   # 指定一个文件导入
+```
+
+```bat
+win.bat backup
+win.bat import backup\2026-11\2026-11-20-153012-mysql.sql.gz
+```
+
+- 落点：`backup/<年-月>/<年-月-日-时分秒>-mysql.sql.gz` 与 `...-mongo.archive.gz`（`backup/` 已加入 `.gitignore`）。文件名带时分秒，同一天多次备份不互相覆盖。
+- 压缩与解压都在**容器内**完成（`mysqldump | gzip`、`mongodump --archive --gzip`，两个官方镜像都自带这些工具），宿主机不需要装 gzip，Linux/macOS 与 Windows 行为一致。
+- MySQL 备份含**全部库**（`--all-databases`，带存储过程/触发器/事件，`--single-transaction` 不锁表）；MongoDB 备份为整实例 archive。
+- 导入按**文件名**识别类型（含 `mysql`/`mongo` 字样，或 `.sql`/`.sql.gz`/`.archive`/`.archive.gz` 扩展名），也认未压缩的 `.sql`/`.archive`。整库还原会覆盖同名数据：MongoDB 带 `--drop`（先删备份中涉及的集合），MySQL 的 dump 自带 `DROP TABLE IF EXISTS`，导入前请确认文件。
+- 需要容器在运行：停了会提示先 `./start.sh`（Windows：`win.bat start`）。MySQL 容器不存在时备份自动跳过；导入 MySQL 文件而容器不存在则报错。
+- 与 `backup-data`（重建前整目录拷 `data/`）互补：那个是防升级事故的物理快照，这个是可跨版本、跨机器迁移的逻辑备份。
+
 ## 自动升级
 
 `upgrade.sh`（Windows：`win.bat upgrade`）把**环境程序本身**升级到 GitHub 上的最新发行版：查询最新 tag、下载源码 zip、按白名单覆盖程序文件，数据库数据与站点内容不受影响。
@@ -311,7 +333,7 @@ win.bat upgrade     :: Windows
 
 流程：读本地 `VERSION` → 经 GitHub API 查最新 tag → 版本相同则提示「已是最新」退出 → 下载并解压该 tag 的源码 zip → 校验文件齐全 → 旧文件备份到 `.upgrade-backup/<旧版本>-<时间戳>/` → 按白名单覆盖 → 询问是否立即重新部署 `[Y/n]`（默认是；非交互环境跳过并提示手动执行）。覆盖中途失败会**自动回滚**到升级前的文件；重新部署失败不回滚（升级本身已成功，按安装脚本的报错处理即可）。
 
-**只覆盖程序文件**：`install.sh`、`win.bat`、`ssl.sh`、`start.sh`、`stop.sh`、`upgrade.sh`、`os/`、`bin/add-site.sh`、`bin/upgrade.ps1`、`README.md`、`LICENSE`、`VERSION`、`.gitignore`、`.gitattributes`，以及基础配置 `etc/nginx/nginx.conf`、`etc/nginx/conf.d/default.conf`、`etc/php/php.ini`、`etc/php/conf.d/*.ini`、`etc/mysql/my.ini`、`etc/mongo/mongodb.conf`。**绝不触碰**：`data/`、`www/`、`code/`、`log/`、`etc/nginx/ssl/`、`etc/nginx/modules-enabled/`、`bin/mkcert*`、`conf.d` 里的自定义站点配置（如 `crm.conf`、`acme-issuer.conf`）、hosts。
+**只覆盖程序文件**：`install.sh`、`win.bat`、`ssl.sh`、`start.sh`、`stop.sh`、`db.sh`、`upgrade.sh`、`os/`、`bin/add-site.sh`、`bin/upgrade.ps1`、`README.md`、`LICENSE`、`VERSION`、`.gitignore`、`.gitattributes`，以及基础配置 `etc/nginx/nginx.conf`、`etc/nginx/conf.d/default.conf`、`etc/php/php.ini`、`etc/php/conf.d/*.ini`、`etc/mysql/my.ini`、`etc/mongo/mongodb.conf`。**绝不触碰**：`data/`、`www/`、`code/`、`log/`、`backup/`、`etc/nginx/ssl/`、`etc/nginx/modules-enabled/`、`bin/mkcert*`、`conf.d` 里的自定义站点配置（如 `crm.conf`、`acme-issuer.conf`）、hosts。
 
 可选参数（两平台等价）：
 

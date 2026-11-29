@@ -17,6 +17,8 @@ REM Pin image versions: win.bat --tag mysql=8.0 --tag nginx=1.27  (repeatable;
 REM names: nginx / mysql / mongo / xqkeji). Without --tag images follow latest.
 REM Back up data\ before recreate: win.bat backup-data  (opt-in, can be slow).
 REM Start/stop installed containers: win.bat start / win.bat stop.
+REM Database backup/restore: win.bat backup / win.bat import <file>.
+REM   Compressed single-file dumps in backup\YYYY-MM\ (mysql optional + mongo).
 REM Self-upgrade from the latest GitHub tag: win.bat upgrade
 REM   (force / backup-data / --local <zip> supported; see bin\upgrade.ps1).
 REM Register one site: win.bat site <name> [project-dir]  (vhost + reload).
@@ -42,6 +44,8 @@ REM redeploying: nginx vhost + hosts entry + reload. See :add_site below.
 if /i "%~1"=="site" goto :add_site
 if /i "%~1"=="start" goto :start_env
 if /i "%~1"=="stop" goto :stop_env
+if /i "%~1"=="backup" goto :db_backup
+if /i "%~1"=="import" goto :db_import
 if /i "%~1"=="upgrade" goto :upgrade_handoff
 
 REM ---- keep the lines above this label 100% ASCII (see :add_site).
@@ -1174,6 +1178,162 @@ set "MSG=数据保留在 %BASE%\data，重新启动执行 win.bat start"
 echo !MSG!
 pause
 exit /b 0
+
+REM ===================== database backup / import =====================
+REM win.bat backup          dump mysql (if installed) + mongo, compressed
+REM win.bat import <file>   restore one backup file (type read from filename)
+REM Compression/decompression happens INSIDE the containers (mysqldump|gzip,
+REM mongodump --archive --gzip; both official images ship these tools), so the
+REM Windows host needs no gzip. Files: backup\YYYY-MM\YYYY-MM-DD-HHMMSS-*.gz.
+REM Restore overwrites same-named data (mongo --drop; mysql dump has DROP TABLE).
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:db_backup
+call :check_docker || goto :fail
+set "DBFOUND=0"
+call :db_backup_one mysql || goto :fail
+call :db_backup_one mongo || goto :fail
+if "!DBFOUND!"=="0" (
+  set "MSG=[错误] 未找到任何数据库容器，请先运行 win.bat 部署。"
+  echo !MSG!
+  goto :fail
+)
+set "MSG=[√] 备份目录：%BASE%\backup（导入：win.bat import 备份文件）"
+echo !MSG!
+pause
+exit /b 0
+
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:db_backup_one
+docker container inspect %~1 >nul 2>&1
+if errorlevel 1 (
+  set "MSG=跳过 %~1（容器不存在；MySQL 未安装属正常）"
+  echo !MSG!
+  exit /b 0
+)
+set "RUN="
+for /f "delims=" %%r in ('docker inspect -f "{{.State.Running}}" %~1 2^>nul') do set "RUN=%%r"
+if not "!RUN!"=="true" (
+  set "MSG=[错误] %~1 容器未在运行，请先执行 win.bat start"
+  echo !MSG!
+  exit /b 1
+)
+set "STAMP="
+for /f "delims=" %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd-HHmmss"') do set "STAMP=%%t"
+set "YM=!STAMP:~0,7!"
+if not exist "%BASE%\backup\!YM!" md "%BASE%\backup\!YM!"
+set "DBFOUND=1"
+if /i "%~1"=="mysql" (
+  set "FILE=%BASE%\backup\!YM!\!STAMP!-mysql.sql.gz"
+  set "MSG=备份 MySQL（全部库）到 !FILE!"
+  echo !MSG!
+  docker exec mysql bash -c "set -o pipefail; mysqldump -uroot -p\"$MYSQL_ROOT_PASSWORD\" --all-databases --single-transaction --routines --triggers --events | gzip" > "!FILE!"
+) else (
+  set "FILE=%BASE%\backup\!YM!\!STAMP!-mongo.archive.gz"
+  set "MSG=备份 MongoDB（整实例 archive）到 !FILE!"
+  echo !MSG!
+  docker exec mongo bash -c "set -o pipefail; mongodump --username \"$MONGO_INITDB_ROOT_USERNAME\" --password \"$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --archive --gzip" > "!FILE!"
+)
+if errorlevel 1 (
+  del /q "!FILE!" >nul 2>&1
+  set "MSG=[错误] %~1 备份失败（详见上方输出），可用 docker logs %~1 排查"
+  echo !MSG!
+  exit /b 1
+)
+set "FSIZE="
+for %%A in ("!FILE!") do set "FSIZE=%%~zA"
+if "!FSIZE!"=="0" (
+  del /q "!FILE!" >nul 2>&1
+  set "MSG=[错误] %~1 备份产出为空，已删除半成品"
+  echo !MSG!
+  exit /b 1
+)
+set "MSG=[√] %~1 备份完成：!FILE!（!FSIZE! 字节）"
+echo !MSG!
+exit /b 0
+
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:db_import
+call :check_docker || goto :fail
+if "%~2"=="" goto :db_import_usage
+set "FILE=%~2"
+if not exist "!FILE!" (
+  set "MSG=[错误] 找不到备份文件：!FILE!"
+  echo !MSG!
+  goto :fail
+)
+set "FSIZE="
+for %%A in ("!FILE!") do set "FSIZE=%%~zA"
+if "!FSIZE!"=="0" (
+  set "MSG=[错误] 备份文件为空：!FILE!"
+  echo !MSG!
+  goto :fail
+)
+set "BN=%~nx2"
+set "DB="
+if not "!BN:mysql=!"=="!BN!" set "DB=mysql"
+if not defined DB if not "!BN:mongo=!"=="!BN!" set "DB=mongo"
+if not defined DB if /i "!BN:~-4!"==".sql" set "DB=mysql"
+if not defined DB if /i "!BN:~-7!"==".sql.gz" set "DB=mysql"
+if not defined DB if /i "!BN:~-8!"==".archive" set "DB=mongo"
+if not defined DB if /i "!BN:~-11!"==".archive.gz" set "DB=mongo"
+if not defined DB (
+  set "MSG=[错误] 无法识别备份类型：!BN!（文件名需含 mysql/mongo，或以 .sql/.sql.gz/.archive/.archive.gz 结尾）"
+  echo !MSG!
+  goto :fail
+)
+set "GZ="
+if /i "!BN:~-3!"==".gz" set "GZ=1"
+docker container inspect !DB! >nul 2>&1
+if errorlevel 1 (
+  set "MSG=[错误] !DB! 容器不存在（MySQL 未安装属正常），请先运行 win.bat 部署"
+  echo !MSG!
+  goto :fail
+)
+set "RUN="
+for /f "delims=" %%r in ('docker inspect -f "{{.State.Running}}" !DB! 2^>nul') do set "RUN=%%r"
+if not "!RUN!"=="true" (
+  set "MSG=[错误] !DB! 容器未在运行，请先执行 win.bat start"
+  echo !MSG!
+  goto :fail
+)
+set "MSG=导入 !DB!：!FILE!（整库还原，同名数据会被覆盖）"
+echo !MSG!
+if "!DB!"=="mysql" (
+  if defined GZ (
+    docker exec -i mysql bash -c "set -o pipefail; gunzip -c | mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\"" < "!FILE!"
+  ) else (
+    docker exec -i mysql bash -c "exec mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\"" < "!FILE!"
+  )
+) else (
+  if defined GZ (
+    docker exec -i mongo bash -c "mongorestore --username \"$MONGO_INITDB_ROOT_USERNAME\" --password \"$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --archive --gzip --drop" < "!FILE!"
+  ) else (
+    docker exec -i mongo bash -c "mongorestore --username \"$MONGO_INITDB_ROOT_USERNAME\" --password \"$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --archive --drop" < "!FILE!"
+  )
+)
+if errorlevel 1 (
+  set "MSG=[错误] 导入失败（详见上方输出），可用 docker logs !DB! 排查"
+  echo !MSG!
+  goto :fail
+)
+set "MSG=[√] 导入完成：!FILE!"
+echo !MSG!
+pause
+exit /b 0
+
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:db_import_usage
+set "MSG=用法：win.bat import 备份文件（文件名含 mysql/mongo，或以 .sql/.sql.gz/.archive/.archive.gz 结尾）"
+echo !MSG!
+goto :fail
 
 REM ===================== upgrade: hand off to bin\upgrade.ps1 =====================
 REM win.bat upgrade [force] [backup-data] [--local <zip>]
