@@ -29,7 +29,7 @@ UPGRADE_FILES=(
     install.sh win.bat ssl.sh start.sh stop.sh db.sh remote-backup.sh upgrade.sh
     os/linux.sh os/macos.sh
     bin/add-site.sh bin/upgrade.ps1
-    README.md LICENSE VERSION .gitignore .gitattributes
+    README.md LICENSE RCLONE-LICENSE.txt VERSION .gitignore .gitattributes
     etc/nginx/nginx.conf etc/nginx/conf.d/default.conf
     etc/php/php.ini etc/mysql/my.ini etc/mongo/mongodb.conf
 )

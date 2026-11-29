@@ -326,8 +326,11 @@ win.bat import backup\2026-11\2026-11-20-153012-mysql.sql.gz
 WebDAV 等），防止本机磁盘损坏、勒索病毒、机房故障导致本地备份一起丢失。默认对
 **文件内容与文件名都加密**（rclone crypt），远端管理方也看不到明文。
 
-**准备**：① 安装 rclone（Windows：`choco install rclone` 或官网下载；Linux/macOS：
-`curl https://rclone.org/install.sh | sudo bash`）；② 用 `rclone config` 配好一个底层远端并记住名称。
+**准备**：① rclone **无需预装**——脚本首次运行会自动下载固定版本（当前 v1.76.0）到 `bin/rclone`
+（Windows 为 `bin\rclone.exe`，由 `win.bat` 引导），按官方 `SHA256SUMS` 校验；也可手动把
+`rclone(.exe)` 放到 `bin/` 直接用，或让脚本退回系统 PATH 里已装的 rclone；② 用
+`bin/rclone config`（Windows）或 `rclone config` 配好一个底层远端并记住名称。二进制被
+`.gitignore` 忽略、不入库；rclone 为 MIT 许可，见 `RCLONE-LICENSE.txt`。
 
 ```bash
 ./remote-backup.sh init                    # 一次性向导：选底层远端、设目录、生成 crypt 密码、测试连通
@@ -373,7 +376,7 @@ win.bat upgrade     :: Windows
 
 流程：读本地 `VERSION` → 经 GitHub API 查最新 tag → 版本相同则提示「已是最新」退出 → 下载并解压该 tag 的源码 zip → 校验文件齐全 → 旧文件备份到 `.upgrade-backup/<旧版本>-<时间戳>/` → 按白名单覆盖 → 询问是否立即重新部署 `[Y/n]`（默认是；非交互环境跳过并提示手动执行）。覆盖中途失败会**自动回滚**到升级前的文件；重新部署失败不回滚（升级本身已成功，按安装脚本的报错处理即可）。
 
-**只覆盖程序文件**：`install.sh`、`win.bat`、`ssl.sh`、`start.sh`、`stop.sh`、`db.sh`、`upgrade.sh`、`os/`、`bin/add-site.sh`、`bin/upgrade.ps1`、`README.md`、`LICENSE`、`VERSION`、`.gitignore`、`.gitattributes`，以及基础配置 `etc/nginx/nginx.conf`、`etc/nginx/conf.d/default.conf`、`etc/php/php.ini`、`etc/php/conf.d/*.ini`、`etc/mysql/my.ini`、`etc/mongo/mongodb.conf`。**绝不触碰**：`data/`、`www/`、`code/`、`log/`、`backup/`、`etc/nginx/ssl/`、`etc/nginx/modules-enabled/`、`bin/mkcert*`、`conf.d` 里的自定义站点配置（如 `crm.conf`、`acme-issuer.conf`）、hosts。
+**只覆盖程序文件**：`install.sh`、`win.bat`、`ssl.sh`、`start.sh`、`stop.sh`、`db.sh`、`remote-backup.sh`、`upgrade.sh`、`os/`、`bin/add-site.sh`、`bin/upgrade.ps1`、`README.md`、`LICENSE`、`RCLONE-LICENSE.txt`、`VERSION`、`.gitignore`、`.gitattributes`，以及基础配置 `etc/nginx/nginx.conf`、`etc/nginx/conf.d/default.conf`、`etc/php/php.ini`、`etc/php/conf.d/*.ini`、`etc/mysql/my.ini`、`etc/mongo/mongodb.conf`。**绝不触碰**：`data/`、`www/`、`code/`、`log/`、`backup/`、`etc/nginx/ssl/`、`etc/nginx/modules-enabled/`、`bin/mkcert*`、`conf.d` 里的自定义站点配置（如 `crm.conf`、`acme-issuer.conf`）、hosts。
 
 可选参数（两平台等价）：
 

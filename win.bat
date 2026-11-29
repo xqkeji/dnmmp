@@ -1426,6 +1426,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%BASE%\bin\upgrade.ps1" -Ba
 REM ===================== remote backup: hand off to remote-backup.sh =====================
 REM 异地备份由 remote-backup.sh（bash + rclone）实现，Windows 需 Git Bash。
 REM 把参数透传给脚本：win.bat backup-remote -> bash remote-backup.sh backup-push。
+REM rclone 免预装：首次进入此处会自动下载 windows 版到 bin\rclone.exe（SHA256 校验）。
 :rb_check_bash
 where bash >nul 2>&1
 if errorlevel 1 (
@@ -1438,6 +1439,51 @@ if not exist "%BASE%\remote-backup.sh" (
   echo !MSG!
   exit /b 1
 )
+call :ensure_rclone || exit /b 1
+exit /b 0
+
+REM ---- rclone bootstrap: fixed version, download + SHA256 verify + unzip ----
+REM 版本与 remote-backup.sh / dnmmp 约定一致；下载失败提示手动放置 bin\rclone.exe。
+:ensure_rclone
+set "RCLONE_EXE=%BASE%\bin\rclone.exe"
+if exist "%RCLONE_EXE%" (
+  "%RCLONE_EXE%" version >nul 2>&1
+  if not errorlevel 1 exit /b 0
+  del "%RCLONE_EXE%" >nul 2>&1
+)
+set "RCLONE_VER=1.76.0"
+set "ARCH=amd64"
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "ARCH=arm64"
+if /i "%PROCESSOR_ARCHITECTURE%"=="x86" set "ARCH=386"
+set "RCLONE_ZIP=rclone-v!RCLONE_VER!-windows-!ARCH!.zip"
+set "RCLONE_URL=https://downloads.rclone.org/v!RCLONE_VER!/!RCLONE_ZIP!"
+set "RCLONE_SUMS=https://downloads.rclone.org/v!RCLONE_VER!/SHA256SUMS"
+set "RCLONE_TMP=%TEMP%\dnmmp-rclone-!RCLONE_VER!-!ARCH!"
+if not exist "%BASE%\bin" md "%BASE%\bin"
+if not exist "!RCLONE_TMP!" md "!RCLONE_TMP!"
+for /l %%i in (1,1,3) do (
+  if not exist "%RCLONE_EXE%" (
+    set "MSG=  下载 rclone v!RCLONE_VER!（windows-!ARCH!，第 %%i/3 次，SHA256 校验）..."
+    echo !MSG!
+    curl.exe -fsSL --retry 2 --max-time 300 -o "!RCLONE_TMP!\!RCLONE_ZIP!" "!RCLONE_URL!" >nul 2>&1
+    if exist "!RCLONE_TMP!\!RCLONE_ZIP!" (
+      curl.exe -fsSL --retry 2 --max-time 60 -o "!RCLONE_TMP!\SHA256SUMS" "!RCLONE_SUMS!" >nul 2>&1
+      powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $d='!RCLONE_TMP!\'; $z='!RCLONE_ZIP!'; $want=(Get-Content ($d+'SHA256SUMS') | Where-Object { $_ -match ('  '+$z+'$') } | Select-Object -First 1) -split '\s+' | Select-Object -First 1; if (-not $want) { exit 1 }; $got=(Get-FileHash ($d+$z) -Algorithm SHA256).Hash.ToLowerInvariant(); if ($want.ToLowerInvariant() -ne $got) { exit 1 }; $x=Join-Path $d 'x'; if (Test-Path $x) { Remove-Item -Recurse -Force $x }; Expand-Archive -LiteralPath ($d+$z) -DestinationPath $x -Force; $b=Get-ChildItem -Recurse -File $x | Where-Object { $_.Name -eq 'rclone.exe' } | Select-Object -First 1; if (-not $b) { exit 1 }; Copy-Item -LiteralPath $b.FullName -Destination '%RCLONE_EXE%' -Force"
+    )
+    if exist "%RCLONE_EXE%" (
+      "%RCLONE_EXE%" version >nul 2>&1
+      if errorlevel 1 del "%RCLONE_EXE%" >nul 2>&1
+    )
+    if not exist "%RCLONE_EXE%" timeout /t 3 >nul
+  )
+)
+if not exist "%RCLONE_EXE%" (
+  set "MSG=[错误] rclone 自动下载失败。请手动下载 rclone.exe 放到 bin\ 后重试（官网 https://rclone.org/downloads/）。"
+  echo !MSG!
+  exit /b 1
+)
+set "MSG=[√] rclone 已就位：bin\rclone.exe（异地备份可用）"
+echo !MSG!
 exit /b 0
 
 :rb_backup_push

@@ -9,7 +9,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 ####################################
 # 前置：
-#   1. 已安装 rclone（Windows: choco install rclone 或官网下载，见 README）；
+#   1. rclone 无需预装：优先用 bin/rclone(.exe)，否则找系统 PATH，都没有则按固定版本
+#      自动从官网下载并校验 SHA256 后落到 bin/（见 README「异地备份」）；
 #   2. 已用 rclone config 配好至少一个底层远端（SFTP/OSS/S3/WebDAV 等）；
 #   3. 加密密码存于 backup/.remote-backup/（backup/ 已被 gitignore，凭据不入库）。
 # 安全：
@@ -24,6 +25,84 @@ RB_CONF="$RB_CONF_DIR/remote-backup.conf"
 RCLONE_CONF="$RB_CONF_DIR/rclone.conf"
 CRYPT_REMOTE="backup-crypt"
 RB_TMP="$BACKUP_DIR/.remote-backup/tmp"
+
+# ---------- rclone 自举（免预装） -----------------------------------------
+# 版本固定，可用 RCLONE_VERSION 环境变量覆盖；RCLONE_PLATFORM 可手动指定官方构建后缀。
+# 查找顺序：仓库 bin/rclone(.exe) -> 系统 PATH -> 官网下载(zip + SHA256SUMS 校验)到 bin/。
+RCLONE_VERSION="${RCLONE_VERSION:-1.76.0}"
+RCLONE_BIN=""
+
+# 用函数转发，下面所有 rclone 调用无需改动；注意查找系统二进制用 type -P（只查 PATH）。
+rclone() { "$RCLONE_BIN" "$@"; }
+
+rclone_platform() {
+    local os arch
+    os="$(uname -s 2>/dev/null || echo Linux)"
+    arch="$(uname -m 2>/dev/null || echo x86_64)"
+    case "$os" in
+        MINGW*|MSYS*|CYGWIN*) os=windows ;;
+        Linux*)   os=linux ;;
+        Darwin*)  os=osx ;;
+        *)        os=linux ;;
+    esac
+    case "$arch" in
+        x86_64|amd64)  arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        i?86)          arch=386 ;;
+        armv7*)        arch=arm-v7 ;;
+        armv6*)        arch=arm-v6 ;;
+        arm*)          arch=arm ;;
+        *)             arch=amd64 ;;
+    esac
+    printf '%s-%s' "$os" "$arch"
+}
+
+rclone_local_path() {
+    local suffix=""
+    case "$(uname -s 2>/dev/null)" in
+        MINGW*|MSYS*|CYGWIN*) suffix=".exe" ;;
+    esac
+    printf '%s/bin/rclone%s' "$1" "$suffix"
+}
+
+# 下载固定版本到 bin/：zip + SHA256SUMS 双校验，失败即中止，不留半截文件
+rclone_bootstrap() {
+    local root="$1" plat zip dest tmp src want got
+    plat="${RCLONE_PLATFORM:-$(rclone_platform)}"
+    zip="rclone-v${RCLONE_VERSION}-${plat}.zip"
+    dest="$(rclone_local_path "$root")"
+    command -v curl >/dev/null 2>&1 \
+      || die "自动下载 rclone 需要 curl；请手动下载 $zip 解压出 rclone 放到 $dest"
+    command -v unzip >/dev/null 2>&1 || command -v 7z >/dev/null 2>&1 || command -v busybox >/dev/null 2>&1 \
+      || die "解压 rclone 需要 unzip / 7z / busybox；请手动解压 $zip 并把 rclone 放到 $dest"
+    tmp="${TMPDIR:-/tmp}/rclone-bootstrap-$$"
+    rm -rf "$tmp"; mkdir -p "$tmp"
+    info "未找到 rclone，自动下载 v${RCLONE_VERSION}（${plat}）到 $(dirname "$dest")/"
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 300 \
+      -o "$tmp/$zip" "https://downloads.rclone.org/v${RCLONE_VERSION}/$zip" \
+      || { rm -rf "$tmp"; die "下载 rclone 失败：$zip"; }
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 60 \
+      -o "$tmp/SHA256SUMS" "https://downloads.rclone.org/v${RCLONE_VERSION}/SHA256SUMS" \
+      || { rm -rf "$tmp"; die "下载 rclone 校验文件失败：SHA256SUMS"; }
+    want=$(awk -v z="$zip" '$2 == z { print $1; exit }' "$tmp/SHA256SUMS")
+    [[ -n $want ]] || { rm -rf "$tmp"; die "SHA256SUMS 中未找到 $zip，拒绝安装"; }
+    got=$(sha256sum "$tmp/$zip" | awk '{print $1}')
+    [[ $want == "$got" ]] || { rm -rf "$tmp"; die "rclone 包 sha256 校验失败（期望 $want / 实际 $got）"; }
+    mkdir -p "$tmp/x"
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -q -o "$tmp/$zip" -d "$tmp/x" || { rm -rf "$tmp"; die "解压 rclone 失败"; }
+    elif command -v 7z >/dev/null 2>&1; then
+      7z x -y -o"$tmp/x" "$tmp/$zip" >/dev/null || { rm -rf "$tmp"; die "解压 rclone 失败"; }
+    else
+      busybox unzip "$tmp/$zip" -d "$tmp/x" >/dev/null || { rm -rf "$tmp"; die "解压 rclone 失败"; }
+    fi
+    src="$(find "$tmp/x" -type f \( -name rclone -o -name rclone.exe \) | head -1)"
+    [[ -n $src && -s $src ]] || { rm -rf "$tmp"; die "解压包中未找到 rclone 可执行文件"; }
+    mkdir -p "$(dirname "$dest")"
+    cp "$src" "$dest" && chmod 0755 "$dest" || { rm -rf "$tmp"; die "安装 rclone 到 $dest 失败"; }
+    rm -rf "$tmp"
+    info "rclone 已就绪：$dest（v${RCLONE_VERSION}，sha256 校验通过）"
+}
 
 info() { printf '\033[32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[警告]\033[0m %s\n' "$*" >&2; }
@@ -49,8 +128,18 @@ EOF
 
 # ---------- 环境检查 -------------------------------------------------------
 require_rclone() {
-    command -v rclone >/dev/null 2>&1 || die \
-      "未找到 rclone，请先安装（Windows: choco install rclone 或官网下载；Linux/macOS: curl https://rclone.org/install.sh | sudo bash），详见 README「异地备份」"
+    if [ -z "$RCLONE_BIN" ]; then
+        local localbin
+        localbin="$(rclone_local_path "$BASE_DIR")"
+        if [ -x "$localbin" ]; then
+            RCLONE_BIN="$localbin"
+        elif type -P rclone >/dev/null 2>&1; then
+            RCLONE_BIN="$(type -P rclone)"
+        else
+            rclone_bootstrap "$BASE_DIR"
+            RCLONE_BIN="$(rclone_local_path "$BASE_DIR")"
+        fi
+    fi
     export RCLONE_CONFIG="$RCLONE_CONF"
 }
 
