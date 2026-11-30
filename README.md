@@ -394,7 +394,7 @@ win.bat import-remote 2026-11\xxx-mongo.archive.gz
   `.gitignore` 中，凭据不会入库；**crypt 密码只存本机**，丢失将无法解密远端备份，
   请把该目录单独备份到安全处。
 - **校验**：上传后比对字节数与 sha256（下载回来算），一致才算成功；失败保留本地备份不删。
-- **保留**：按 `init` 设定的天数删除远端与本地旧备份，`keep_count>0` 时额外保留最近 N 个。
+- **保留**：按 `init` 设定的天数（默认 90）删除远端与本地旧备份，`keep_count>0` 时额外保留最近 N 个。
 - **一次推送全部**：`backup-push` 会把本轮新产生的归档一并推送——`db.sh` 的 MySQL
   (`*-mysql.sql.gz`) 与 MongoDB (`*-mongo.archive.gz`) 备份，以及 `upload-backup.sh`
   产出的各项目上传归档 (`*-upload-*.tar.gz`)；文件名带 `mysql`/`mongo`/`upload` 标记
