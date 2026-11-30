@@ -26,7 +26,7 @@ die() { printf '\033[31m[错误]\033[0m %s\n' "$*" >&2; exit 1; }
 
 # 升级覆盖白名单：只列程序文件与基础配置，用户数据/自定义配置不在其中
 UPGRADE_FILES=(
-    install.sh win.bat ssl.sh start.sh stop.sh db.sh remote-backup.sh upgrade.sh
+    install.sh win.bat ssl.sh start.sh stop.sh db.sh upload-backup.sh remote-backup.sh upgrade.sh
     os/linux.sh os/macos.sh
     bin/add-site.sh bin/upgrade.ps1
     README.md LICENSE RCLONE-LICENSE.txt VERSION .gitignore .gitattributes

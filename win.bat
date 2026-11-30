@@ -19,6 +19,8 @@ REM Back up data\ before recreate: win.bat backup-data  (opt-in, can be slow).
 REM Start/stop installed containers: win.bat start / win.bat stop.
 REM Database backup/restore: win.bat backup / win.bat import <file>.
 REM   Compressed single-file dumps in backup\YYYY-MM\ (mysql optional + mongo).
+REM Upload directory backup: win.bat backup-upload (scan all projects under www\).
+REM   Restore: win.bat restore-upload <archive> [--force] (Git Bash required).
 REM Self-upgrade from the latest GitHub tag: win.bat upgrade
 REM   (force / backup-data / --local <zip> supported; see bin\upgrade.ps1).
 REM Register one site: win.bat site <name> [project-dir]  (vhost + reload).
@@ -52,6 +54,8 @@ if /i "%~1"=="init-remote" goto :rb_init
 if /i "%~1"=="list-remote" goto :rb_list
 if /i "%~1"=="verify-remote" goto :rb_verify
 if /i "%~1"=="prune-remote" goto :rb_prune
+if /i "%~1"=="backup-upload" goto :upload_backup
+if /i "%~1"=="restore-upload" goto :upload_restore
 if /i "%~1"=="upgrade" goto :upgrade_handoff
 
 REM ---- keep the lines above this label 100% ASCII (see :add_site).
@@ -1518,4 +1522,36 @@ exit /b !errorlevel!
 :rb_prune
 call :rb_check_bash || goto :fail
 bash "%BASE%\remote-backup.sh" prune
+exit /b !errorlevel!
+
+REM ===================== upload directory backup: hand off to upload-backup.sh =====================
+REM 上传目录备份由 upload-backup.sh（bash + tar）实现，Windows 需 Git Bash。
+REM 自动扫描 www 下所有项目的 upload/asset 目录，不写死项目名。
+:check_upload_bash
+where bash >nul 2>&1
+if errorlevel 1 (
+  set "MSG=[错误] 上传目录备份需要 Git Bash（bash 命令）。请安装 Git for Windows 并确保 bash 在 PATH 中。"
+  echo !MSG!
+  exit /b 1
+)
+if not exist "%BASE%\upload-backup.sh" (
+  set "MSG=[错误] 缺少 upload-backup.sh，请在完整的 dnmmp 目录内运行。"
+  echo !MSG!
+  exit /b 1
+)
+exit /b 0
+
+:upload_backup
+call :check_upload_bash || goto :fail
+bash "%BASE%\upload-backup.sh" backup
+exit /b !errorlevel!
+
+:upload_restore
+call :check_upload_bash || goto :fail
+if "%~2"=="" (
+  set "MSG=用法：win.bat restore-upload 归档文件 [--force] [目标目录]"
+  echo !MSG!
+  exit /b 1
+)
+bash "%BASE%\upload-backup.sh" restore "%~2" %~3 %~4
 exit /b !errorlevel!
