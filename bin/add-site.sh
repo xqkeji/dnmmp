@@ -177,8 +177,8 @@ $cert_block
 
 	root    "$CONTAINER_ROOT";
 	# 禁止 asset 与 upload 目录里的 php 被执行，必须排在下面的 php 处理之前
-	location ~* ^/(?:asset|upload)/.*\.(?:php\d?|phtml\d?|phar)\$ {
-		deny all;
+	location ~* (?:^|/)(?:asset|upload)/.*\.(?:php[0-9]*|phtml[0-9]*|phps|phar|cgi|pl|py|sh)\$ {
+		return 404;
 	}
 	location / {
 		index  index.html index.htm index.php;
