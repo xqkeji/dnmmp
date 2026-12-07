@@ -178,10 +178,11 @@ dnmmp 目录需在 Docker Desktop 的共享盘里（WSL2 后端默认共享所�
 | MySQL | mysql | 3306 | 172.0.0.200 | root / xqkeji.cn |
 | MongoDB | mongo | 27017 | 172.0.0.100 | root / xqkeji.cn |
 | PHP-FPM | xqkeji | 9000 | 172.0.0.10 | — |
+| RoadRunner（可选，rr 后端站点） | `rr-<站点>` | 不发布宿主机端口 | 172.0.0.11 起第一个空闲地址 | — |
 
 MySQL 是可选组件：安装时确认跳过就没有 mysql 容器，其余服务不受影响；`data/mysql` 里的旧数据始终保留。
 
-nginx 通过 `fastcgi_pass 172.0.0.10:9000` 把 PHP 请求转给 xqkeji 容器（见 `etc/nginx/conf.d/default.conf`）。
+nginx 默认通过 `fastcgi_pass 172.0.0.10:9000` 把 PHP 请求转给 xqkeji 容器（见 `etc/nginx/conf.d/default.conf`）；用 `ADD_SITE_BACKEND=rr` 登记的站点改成 `proxy_pass` 到该站点自己的 `rr-<站点>` 容器，见「新增站点 → PHP 后端」。
 
 | 目录 | 用途 | 容器内路径 |
 | --- | --- | --- |
@@ -250,7 +251,7 @@ win.bat site crm "D:\dnmmp\www\default\crm"
 
 本地路径做三件事（与旧版一致）：
 
-1. 生成 `etc/nginx/conf.d/<name>.conf`：443 ssl（证书用 `etc/nginx/ssl/local.pem`）、`server_name <域名>`、`error_log /home/log/<name>.log`、PHP 转发 `172.0.0.10:9000`，并带上 `asset/`、`upload/` 目录禁止执行 PHP 的规则。root 写的是容器内路径：宿主机 `www/` 就是容器 `/home/www/`，所以**项目必须放在 `www/` 下**，脚本自己换算，放在外面直接报错。站点入口目录是 `<项目目录>/www`，不存在就报错，不写任何配置。
+1. 生成 `etc/nginx/conf.d/<name>.conf`：443 ssl（证书用 `etc/nginx/ssl/local.pem`）、`server_name <域名>`、`error_log /home/log/<name>.log`、PHP 转发 `172.0.0.10:9000`（rr 后端换成反代本站点的 `rr-<域名>` 容器，见下面「PHP 后端」），并带上 `asset/`、`upload/` 目录禁止执行 PHP 的规则。root 写的是容器内路径：宿主机 `www/` 就是容器 `/home/www/`，所以**项目必须放在 `www/` 下**，脚本自己换算，放在外面直接报错。站点入口目录是 `<项目目录>/www`，不存在就报错，不写任何配置。
 2. 宿主机 hosts 追加 `127.0.0.1 <域名>`。Linux / macOS 没有写权限时走 `sudo`；Windows 先直接写，被拒绝就弹一次 UAC 提权重试。
 3. `docker exec nginx nginx -t` 通过后 `docker exec nginx nginx -s reload`。nginx 容器没在跑就跳过重载，下次启动自然用新配置。
 
@@ -274,6 +275,33 @@ win.bat site crm "D:\dnmmp\www\default\crm"
 新站点只写自己的 `server_name`，不碰 `default.conf` 的 `default_server`。
 
 fast-admin 用 `composer create-project` 建项目时会自动向上找到并执行本脚本。**在 php 容器里创建的项目看不到环境根目录**（容器只挂载了 `www`），这时脚本不执行、只打印提示，回到宿主机补上面那条命令即可。
+
+### PHP 后端：fpm（默认）与 rr（RoadRunner 常驻）
+
+`add-site.sh` / `win.bat site` 的 PHP 后端可选，环境变量 `ADD_SITE_BACKEND` 决定，**不传就是 fpm，行为与旧版一致**（两个平台的生成结果都实测比对过：与改动前的脚本输出只差一行 `# PHP backend: fpm` 注释）：
+
+```bash
+ADD_SITE_BACKEND=rr ./bin/add-site.sh crm      # Linux / macOS
+```
+
+```bat
+set ADD_SITE_BACKEND=rr
+win.bat site crm                               # Windows
+```
+
+rr 与 fpm 的差别只有 nginx 那个 `location ~ \.php` 指向哪里：fpm 是 `fastcgi_pass 172.0.0.10:9000`（共用 xqkeji 容器），rr 是 `proxy_pass http://172.0.0.<n>:8080`（本站点自己的容器）。**静态文件仍由 nginx 发**，`asset/`、`upload/` 禁止执行 PHP 的规则、证书、hosts、ACME 逻辑全部共用。
+
+- **一站一容器**：RoadRunner 3.3.2 没有具名插件实例——`container/plugins.go` 只把 http 插件注册一次，插件 `Init()` 只读 `http` 这一个配置段，官方 63 KB 的配置样例里也没有任何带点的插件实例键。所以一个 rr 进程只能有一个 http pool、只能服务一个站点；容器名 `rr-<站点>`，由 `add-site.sh` 按需创建，`install.sh` 不管它（没 rr 站点就不占那几百 MB）。
+- **前置条件**（缺任一直接被脚本拦下）：站点根有 `psr-worker.php` 和 `.rr.yaml`（`xqkeji/fast-admin` 骨架自带，随 `composer create-project` 落到项目根）、`vendor/autoload.php` 已存在。依赖要在容器里装：`docker exec xqkeji composer install -d /home/www/<站点>`。
+- **容器**：镜像默认 `xqkeji/rr-xqkeji`（`RR_IMAGE` 可覆盖），站点根挂到 `/var/www/html`——正好是镜像 `CMD rr serve -c /var/www/html/.rr.yaml` 的路径，`php.ini` 与 `log/php` 与 xqkeji 容器同源。地址在 `172.0.0.11`–`172.0.0.250` 里挑第一个空闲的（172.0.0.2 是 nginx、10 是 xqkeji、100 是 mongo、200 是 mysql）；已有 `rr-<站点>` 就复用它的地址，重跑不换 IP。只监听容器网段，不发布宿主机端口。
+- **配置回滚**：`nginx -t` 不通过时，本次新建的 conf 与 rr 容器一起删掉，不留一个没人反代的常驻进程。
+- **已是 fpm 的站点想切 rr**：脚本只警告、不改动既有 conf（可能已被手工改过）。删掉 `etc/nginx/conf.d/<name>.conf` 再带 `ADD_SITE_BACKEND=rr` 重跑。
+- **改配置 / 改代码**：RR 不热加载 `.rr.yaml`，改完必须 `docker restart rr-<站点>`；改 PHP 代码是否立刻生效取决于 opcache（镜像里 `opcache.enable_cli=1`），要稳就同样重启容器。日志 `docker logs rr-<站点>`。
+- **启停**：`./start.sh` / `./stop.sh` 与 `win.bat start` / `win.bat stop` 会枚举 `xqkeji-net` 上的 `rr-*` 一起处理，不用记容器名。
+- **超时对齐**：nginx 侧 `proxy_read_timeout 300s`（与 http 级 `fastcgi_read_timeout` 同值），站点 `.rr.yaml` 的 `http.pool.supervisor.exec_ttl` 要与之一致，否则 RR 先杀 worker、nginx 拿到半截响应。
+
+> **当前可用性**（实测）：Docker Hub 上已发布的 `xqkeji/rr-xqkeji` 镜像里那份 `xqkeji.so` 还是 1.3.9 —— `strings xqkeji.so | grep toPsrResponse` 零命中，而常驻出口 `Response::toPsrResponse()` 是 1.3.10 才有的。也就是说**站点、反代、容器这套现在是通的，跑起来还差一个 1.3.11 的镜像**。
+> 框架侧的常驻改造见 `xqkeji/php-xqkeji` 仓库 README 的「RoadRunner 镜像说明」。
 
 ## 重复执行、停止与启动
 

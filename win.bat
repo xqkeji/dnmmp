@@ -735,6 +735,19 @@ set "REL="
 for /f "delims=" %%r in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "$p=$env:AS_PROJ; $b=$env:AS_WWW; if($p.StartsWith($b,[System.StringComparison]::OrdinalIgnoreCase)){ $p.Substring($b.Length).Replace([char]92,[char]47) }"') do set "REL=%%r"
 if not defined REL goto :site_outside
 set "CONTAINER_ROOT=/home/www/%REL%/www"
+REM PHP backend, chosen by the same env var as bin/add-site.sh:
+REM   fpm (default) nginx fastcgi_pass -> php-fpm inside the xqkeji container
+REM   rr            nginx proxy_pass   -> a per-site RoadRunner container named rr-<site>
+REM One rr process can only serve one site: RR registers the http plugin exactly
+REM once, its Init() reads a single "http" config section, and the endure container
+REM has no named-instance mechanism, so an "http.<name>:" key is never parsed.
+REM So rr means one container per site, created lazily right below.
+set "BACKEND=fpm"
+if defined ADD_SITE_BACKEND set "BACKEND=%ADD_SITE_BACKEND%"
+if not "!BACKEND!"=="fpm" if not "!BACKEND!"=="rr" goto :site_bad_backend
+if not defined RR_IMAGE set "RR_IMAGE=xqkeji/rr-xqkeji"
+set "RR_CREATED="
+set "RR_IP="
 set "CONF=%BASE%\etc\nginx\conf.d\%NAME%.conf"
 set "HOSTS_FILE=%SystemRoot%\System32\drivers\etc\hosts"
 REM Override for tests / non-standard Windows directories.
@@ -775,6 +788,13 @@ if defined LOCAL_MODE (
 )
 echo !MSG!
 echo ==============================================================
+REM rr: create/attach this site's RoadRunner container before the vhost is
+REM written (prepare also runs when the conf already exists, so a deleted
+REM container comes back on the next run).
+if not "!BACKEND!"=="rr" goto :site_rr_done
+call :site_rr_prepare
+if errorlevel 1 goto :site_fail
+:site_rr_done
 call :site_check_existing
 if defined SKIP_CONF goto :site_hosts
 if defined LOCAL_MODE (
@@ -813,6 +833,15 @@ set "SKIP_CONF="
 if exist "%CONF%" (
   set "MSG=[跳过] 配置已存在，不覆盖：%CONF%"
   echo !MSG!
+  REM An existing vhost keeps the backend it was generated with, so say which one
+  REM it is instead of silently ignoring the requested switch.
+  set "CONF_BACKEND=fpm"
+  findstr /c:"# PHP backend: rr" "%CONF%" >nul 2>&1
+  if not errorlevel 1 set "CONF_BACKEND=rr"
+  if not "!CONF_BACKEND!"=="!BACKEND!" (
+    set "MSG=[警告] 该配置是 !CONF_BACKEND! 后端生成的，本次未改动。切换后端：删掉该文件后重跑（rr 需 set ADD_SITE_BACKEND=rr）"
+    echo !MSG!
+  )
   set "SKIP_CONF=1"
   goto :eof
 )
@@ -823,6 +852,97 @@ if not errorlevel 1 (
   set "SKIP_CONF=1"
 )
 goto :eof
+
+REM ===================== helper :site_rr_prepare =====================
+REM rr backend: this site's own RoadRunner container, created lazily so an
+REM fpm-only env never even pulls the image. The config file belongs to the
+REM project (.rr.yaml at the site root) because the image CMD reads
+REM /var/www/html/.rr.yaml and the site root is mounted exactly there.
+REM RR_IP / RR_CREATED feed :site_write_conf and the :site_reload rollback.
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:site_rr_prepare
+if exist "%PROJ%\psr-worker.php" goto :site_rr_yaml
+set "MSG=[错误] rr 后端要求项目根有 psr-worker.php（RoadRunner 的 worker 桥接），%PROJ% 里没有"
+echo !MSG!
+exit /b 1
+:site_rr_yaml
+if exist "%PROJ%\.rr.yaml" goto :site_rr_vendor
+set "MSG=[错误] rr 后端要求项目根有 .rr.yaml：容器按镜像 CMD 读 /var/www/html/.rr.yaml，%PROJ% 里没有"
+echo !MSG!
+exit /b 1
+:site_rr_vendor
+if exist "%PROJ%\vendor\autoload.php" goto :site_rr_docker
+set "MSG=[错误] 项目依赖没装，先在 php 容器里执行：docker exec xqkeji composer install -d /home/www/%REL%"
+echo !MSG!
+exit /b 1
+:site_rr_docker
+docker info >nul 2>&1
+if errorlevel 1 (
+  set "MSG=[错误] Docker 未运行，请先启动 Docker 再添加 rr 站点"
+  echo !MSG!
+  exit /b 1
+)
+docker network inspect xqkeji-net >nul 2>&1
+if errorlevel 1 (
+  set "MSG=[错误] 缺少网络 xqkeji-net，请先运行 win.bat 部署环境"
+  echo !MSG!
+  exit /b 1
+)
+REM An existing container keeps its address: regenerating the vhost must not move
+REM the site to a different IP.
+docker container inspect rr-%NAME% >nul 2>&1
+if errorlevel 1 goto :site_rr_alloc
+set "RR_IP="
+for /f "delims=" %%i in ('docker inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}" rr-%NAME% 2^>nul') do set "RR_IP=%%i"
+if not defined RR_IP (
+  set "MSG=[错误] rr-%NAME% 没有挂在 xqkeji-net 上，取不到地址：请先 docker rm -f rr-%NAME% 再重跑"
+  echo !MSG!
+  exit /b 1
+)
+set "MSG=[√] 复用已存在的 rr-%NAME%（!RR_IP!:8080）"
+echo !MSG!
+exit /b 0
+:site_rr_alloc
+REM First free 172.0.0.x from 11 up, read from the live network (10 is the fpm
+REM container, 2 nginx, 100 mongo, 200 mysql). The JSON is parsed by PowerShell
+REM instead of a Go template: cmd quoting around {{...}} is fragile, and the
+REM command text only ever sees fixed literals.
+set "RR_IP="
+for /f "delims=" %%i in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "$used=@(); $j=(docker network inspect xqkeji-net 2^>^$null) -join '' ^| ConvertFrom-Json; if($j.Containers){$used=@($j.Containers.PSObject.Properties.Value.IPv4Address)}; $free=11..250 ^| Where-Object {$used -notcontains ('172.0.0.'+$_+'/24')} ^| Select-Object -First 1; if($free){'172.0.0.'+$free}"') do set "RR_IP=%%i"
+if not defined RR_IP (
+  set "MSG=[错误] 172.0.0.11-172.0.0.250 没有空闲地址，无法给 %NAME% 分配 rr 容器 IP"
+  echo !MSG!
+  exit /b 1
+)
+docker image inspect %RR_IMAGE% >nul 2>&1
+if errorlevel 1 (
+  set "MSG=拉取镜像 %RR_IMAGE%"
+  echo !MSG!
+  docker pull %RR_IMAGE% >nul 2>&1
+  if errorlevel 1 (
+    set "MSG=[错误] 镜像 %RR_IMAGE% 拉取失败：请检查网络，或手工 docker pull 后重跑"
+    echo !MSG!
+    exit /b 1
+  )
+)
+set "MSG=启动 rr-%NAME% 容器（!RR_IP!:8080）"
+echo !MSG!
+docker run -d --name rr-%NAME% --restart=always ^
+  --network xqkeji-net --ip !RR_IP! ^
+  -v "%PROJ%:/var/www/html" ^
+  -v "%BASE%\etc\php\php.ini:/usr/local/etc/php/php.ini" ^
+  -v "%BASE%\log\php:/home/log" ^
+  %RR_IMAGE% >nul
+if errorlevel 1 (
+  set "MSG=[错误] 启动 rr-%NAME% 容器失败，详见 docker logs rr-%NAME%"
+  echo !MSG!
+  exit /b 1
+)
+REM Created in this run: :site_reload removes it again if nginx -t fails.
+set "RR_CREATED=1"
+exit /b 0
 
 REM ===================== helper :site_write_conf =====================
 REM Written line by line with >> instead of one parenthesized block: outside a
@@ -836,6 +956,7 @@ REM ----
 if exist "%CONF%" del "%CONF%" >nul 2>&1
 > "%CONF%" echo # Generated by win.bat site for %DOMAIN% -- edit freely.
 >> "%CONF%" echo # Re-running win.bat site never overwrites an existing file.
+>> "%CONF%" echo # PHP backend: %BACKEND%
 >> "%CONF%" echo server {
 >> "%CONF%" echo 	listen       443 ssl;
 >> "%CONF%" echo 	server_name  %DOMAIN%;
@@ -866,6 +987,28 @@ set "MSG=	# 禁止 asset 与 upload 目录里的 php 被执行，必须排在下
 >> "%CONF%" echo 		autoindex  off;
 >> "%CONF%" echo 		try_files $uri $uri/ /index.php?_url=$uri^&$args;
 >> "%CONF%" echo 	}
+if not "!BACKEND!"=="rr" goto :site_php_fpm
+REM rr: plain HTTP reverse proxy to the site's RoadRunner container. Host must be
+REM forwarded (RR builds the absolute URI from it); PATH_INFO is not needed
+REM because the framework routes on REQUEST_URI.
+>> "%CONF%" echo 	# rr backend: container rr-%NAME% at !RR_IP!:8080, plain HTTP proxy (not fastcgi)
+>> "%CONF%" echo 	location ~ \.php(.*)$  {
+>> "%CONF%" echo 		try_files		$uri = 404;
+>> "%CONF%" echo 		proxy_pass     http://!RR_IP!:8080;
+>> "%CONF%" echo 		proxy_http_version 1.1;
+>> "%CONF%" echo 		proxy_set_header Host              $host;
+>> "%CONF%" echo 		proxy_set_header X-Real-IP         $remote_addr;
+>> "%CONF%" echo 		proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+>> "%CONF%" echo 		proxy_set_header X-Forwarded-Proto $scheme;
+>> "%CONF%" echo 		proxy_connect_timeout 30s;
+>> "%CONF%" echo 		proxy_send_timeout    300s;
+>> "%CONF%" echo 		proxy_read_timeout    300s;
+>> "%CONF%" echo 	}
+>> "%CONF%" echo }
+set "MSG=[√] 已生成 %CONF%"
+echo !MSG!
+exit /b 0
+:site_php_fpm
 >> "%CONF%" echo 	location ~ \.php(.*)$  {
 >> "%CONF%" echo 		try_files		$uri = 404;
 >> "%CONF%" echo 		fastcgi_pass   172.0.0.10:9000;
@@ -965,6 +1108,13 @@ if errorlevel 1 (
   del "%CONF%" >nul 2>&1
   if defined ACMOD_NEW del "%AMOD%" >nul 2>&1
   if defined ACISS_NEW del "%AISS%" >nul 2>&1
+  REM A container created by this run is rolled back too, so a broken vhost never
+  REM leaves a resident worker nobody proxies to.
+  if defined RR_CREATED (
+    docker rm -f rr-%NAME% >nul 2>&1
+    set "MSG=[√] 已删除本次新建的容器 rr-%NAME%"
+    echo !MSG!
+  )
   set "MSG=[错误] nginx 自检未通过，已删除刚生成的配置，原有站点未受影响。若报 ngx_http_acme_module.so 找不到，说明镜像太旧：请重新部署（win.bat）拉取新镜像"
   echo !MSG!
   exit /b 1
@@ -1053,6 +1203,12 @@ REM ----
 echo ==============================================================
 set "MSG= 站点目录：%DOCROOT%（容器内 %CONTAINER_ROOT%）"
 echo !MSG!
+if not "!BACKEND!"=="rr" goto :site_report_backend_done
+set "MSG= PHP 后端：rr（容器 rr-%NAME%，!RR_IP!:8080；配置 %PROJ%\.rr.yaml = 容器内 /var/www/html/.rr.yaml）"
+echo !MSG!
+set "MSG= 改 .rr.yaml 要重启容器才生效（RR 不热加载）：docker restart rr-%NAME%；日志：docker logs rr-%NAME%"
+echo !MSG!
+:site_report_backend_done
 set "MSG= 访问地址：https://%DOMAIN%/（http 会被 301 跳到 https）"
 echo !MSG!
 if defined LOCAL_MODE (
@@ -1076,6 +1232,15 @@ REM ----
 set "MSG=用法：win.bat site <name> [project-dir]"
 echo !MSG!
 set "MSG=      域名交互选择：默认 <name>.xqkeji.dev（本地证书 + hosts），其它域名用 ACME 自动签发 Let's Encrypt 证书（需公网 DNS 与 80 端口）"
+echo !MSG!
+set "MSG=      PHP 后端用环境变量选：set ADD_SITE_BACKEND=rr 走本站点独立的 RoadRunner 容器（默认 fpm，即 nginx 反代 xqkeji 容器的 php-fpm）"
+echo !MSG!
+exit /b 1
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:site_bad_backend
+set "MSG=[错误] ADD_SITE_BACKEND 只能是 fpm 或 rr，当前是：%BACKEND%"
 echo !MSG!
 exit /b 1
 REM ---- keep the lines above this label 100% ASCII (see :add_site).
@@ -1144,6 +1309,20 @@ for %%c in (nginx mysql mongo xqkeji) do (
     echo !MSG!
   )
 )
+REM Site-level RoadRunner containers (one per site, named rr-<site>) are created
+REM by "win.bat site" and are not in the fixed list above; enumerate them from the
+REM network instead of keeping a second registry.
+for /f "delims=" %%c in ('docker ps -a --filter "network=xqkeji-net" --format "{{.Names}}" 2^>nul ^| findstr /r /b "rr-"') do (
+  set "FOUND=1"
+  docker start %%c >nul
+  if errorlevel 1 (
+    set "MSG=[错误] 启动 %%c 失败（常见原因：端口被占用），详见 docker logs %%c"
+    echo !MSG!
+    goto :fail
+  )
+  set "MSG=[√] 已启动 %%c"
+  echo !MSG!
+)
 if "!FOUND!"=="0" (
   set "MSG=[错误] 未找到任何 dnmmp 容器，请先运行 win.bat 部署。"
   echo !MSG!
@@ -1177,6 +1356,18 @@ for %%c in (nginx mysql mongo xqkeji) do (
     set "MSG=跳过 %%c（容器不存在）"
     echo !MSG!
   )
+)
+REM See :start_env: rr-<site> containers are enumerated from the network.
+for /f "delims=" %%c in ('docker ps -a --filter "network=xqkeji-net" --format "{{.Names}}" 2^>nul ^| findstr /r /b "rr-"') do (
+  set "FOUND=1"
+  docker stop %%c >nul
+  if errorlevel 1 (
+    set "MSG=[错误] 停止 %%c 失败，请手动执行：docker stop %%c"
+    echo !MSG!
+    goto :fail
+  )
+  set "MSG=[√] 已停止 %%c"
+  echo !MSG!
 )
 if "!FOUND!"=="0" (
   set "MSG=[错误] 未找到任何 dnmmp 容器，请先运行 win.bat 部署。"

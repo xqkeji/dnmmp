@@ -22,6 +22,17 @@
 # 域名已被别的虚拟主机占用就不再抢，hosts 里已解析该域名就不再追加。
 # 全程不碰 default.conf，默认站点照常。
 #
+# PHP 后端可选（ADD_SITE_BACKEND，默认 fpm，不传就完全是原来的行为）：
+#   fpm —— nginx fastcgi_pass 172.0.0.10:9000，共用 xqkeji 容器里的 php-fpm。
+#   rr  —— nginx proxy_pass 到本站点自己的 rr-<name> 容器（RoadRunner 常驻 worker）。
+#          一个 rr 进程只能服务一个站点：http 插件在 RR 里只注册一个实例，
+#          Init 只读 `http` 一个配置段，`http.<名字>:` 这种具名写法根本不会被解析，
+#          而 psr-worker.php 用进程级 const APP_ROOT 定位项目、每个项目还有各自
+#          的 vendor/ 与 App 单例，隔离粒度天然是进程而不是请求。
+#          所以 rr 是一站一容器：本脚本负责按需创建 rr-<name>，install.sh 不管它。
+#          配置 .rr.yaml 属于项目本身（随 composer create-project 落到站点根），
+#          容器把站点根挂到 /var/www/html，正好是镜像 CMD 里写的 rr serve 路径。
+#
 # 在宿主机上跑，不是在容器里跑：hosts 是宿主机的文件，重载要 docker exec。
 # Windows + Docker Desktop 请用 win.bat site <name>。
 # fast-admin 的 post-create 钩子找到本脚本就会自动调用它。
@@ -40,6 +51,19 @@ ISSUER_CONF="$CONF_DIR/acme-issuer.conf"
 CREATED_FILES=()
 # 与 install.sh 的 IP_PHP 一致；nginx 容器通过它连 php-fpm
 FASTCGI_PASS=172.0.0.10:9000
+# PHP 后端：fpm（默认，原行为）/ rr（本站点一个 RoadRunner 容器）
+BACKEND=${ADD_SITE_BACKEND:-fpm}
+case "$BACKEND" in
+    fpm | rr) ;;
+    *) die "ADD_SITE_BACKEND 只能是 fpm 或 rr，当前是：$BACKEND" ;;
+esac
+# rr 容器：镜像名/端口/起始分配 IP。172.0.0.10 是 xqkeji(php-fpm)、2 是 nginx、
+# 100 是 mongo、200 是 mysql，站点级 rr 从 11 往后找第一个没被占用的地址。
+RR_IMAGE=${RR_IMAGE:-xqkeji/rr-xqkeji}
+RR_PORT=8080
+RR_IP_FROM=11
+# 本次运行新建的 rr 容器名；nginx -t 失败时连同配置一起删掉，不留半套
+RR_CONTAINER=
 # 便于测试/非标准系统覆盖
 HOSTS_FILE=${HOSTS_FILE:-/etc/hosts}
 
@@ -52,8 +76,11 @@ usage() {
 用法：./bin/add-site.sh <name> [project-dir]
       域名交互选择：默认 <name>.${DOMAIN_SUFFIX}（本地证书 + hosts），
       其它域名用 ACME 模块自动签发 Let's Encrypt 证书（需公网 DNS 与 80 端口）
+      PHP 后端用环境变量选：ADD_SITE_BACKEND=rr 走本站点独立的 RoadRunner 容器
+      （默认 fpm，即 nginx 反代 xqkeji 容器的 php-fpm）
       例：./bin/add-site.sh crm
           ./bin/add-site.sh crm "$BASE_DIR/www/default/crm"
+          ADD_SITE_BACKEND=rr ./bin/add-site.sh crm
 EOF
     exit 1
 }
@@ -74,6 +101,72 @@ case "$PROJ" in
     *) die "项目必须放在 $BASE_DIR/www 下，nginx/php 容器只挂载了 www：$PROJ" ;;
 esac
 CONTAINER_ROOT="/home/www/$REL/www"
+
+# ---- rr 后端：项目自检 + 站点容器 ----
+# rr 与 fpm 的差别只有 nginx 的 php location 指向哪里，站点目录、证书、hosts 逻辑全部共用。
+NET_NAME=xqkeji-net
+if [ "$BACKEND" = rr ]; then
+    [ -f "$PROJ/psr-worker.php" ] || die "rr 后端要求项目根有 psr-worker.php（RoadRunner 的 worker 桥接），$PROJ 里没有"
+    [ -f "$PROJ/.rr.yaml" ] || die "rr 后端要求项目根有 .rr.yaml：容器按镜像 CMD 读 /var/www/html/.rr.yaml，$PROJ 里没有"
+    # vendor/ 是 composer 产物，宿主机平台与容器不同，必须在容器里装（fast-admin 的 require 里有 roadrunner/http）
+    [ -f "$PROJ/vendor/autoload.php" ] || die "项目依赖没装，先执行：docker exec xqkeji composer install -d /home/www/$REL"
+fi
+
+# rr 镜像不在 install.sh 的拉取清单里：rr 是可选后端，没站点就不该占几百 MB
+pull_rr_image() {
+    docker image inspect "$RR_IMAGE" >/dev/null 2>&1 && return 0
+    info "拉取镜像 $RR_IMAGE"
+    if ! docker pull "$RR_IMAGE"; then
+        docker image inspect "$RR_IMAGE" >/dev/null 2>&1 || \
+            die "镜像 $RR_IMAGE 拉取失败且本地不存在：请检查网络，或手工 docker pull 后重跑"
+        warn "拉取失败，使用本地已有的 $RR_IMAGE 继续（可能不是最新版）"
+    fi
+}
+
+# 取网络上已被占用的地址末段。逐行整值比对，避免 11 误命中 110。
+rr_used_octets() {
+    docker network inspect -f '{{range .Containers}}{{.IPv4Address}}
+{{end}}' "$NET_NAME" 2>/dev/null | sed -n 's|^172\.0\.0\.\([0-9][0-9]*\)/.*|\1|p'
+}
+
+rr_pick_ip() {
+    local i used
+    used=$(rr_used_octets)
+    for ((i = RR_IP_FROM; i <= 250; i++)); do
+        if ! printf '%s\n' "$used" | grep -qx -- "$i"; then
+            printf '172.0.0.%s' "$i"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ensure_rr_container() {
+    command -v docker >/dev/null 2>&1 || die "rr 后端需要 docker 命令（未安装或不在 PATH）"
+    docker info >/dev/null 2>&1 || die "Docker 未运行，请先启动 Docker 再添加 rr 站点"
+    docker network inspect "$NET_NAME" >/dev/null 2>&1 || die "缺少网络 $NET_NAME，请先运行 ./install.sh"
+
+    # 已有容器就复用它的地址（重跑本脚本、或配置被回滚后再生成，都不能换 IP）
+    if docker container inspect "rr-$NAME" >/dev/null 2>&1; then
+        RR_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "rr-$NAME" 2>/dev/null)
+        [ -n "$RR_IP" ] || die "rr-$NAME 没有挂在 $NET_NAME 上，取不到地址：请先 docker rm -f rr-$NAME 再重跑"
+        info "复用已存在的 rr-$NAME（$RR_IP:$RR_PORT）"
+        return 0
+    fi
+
+    RR_IP=$(rr_pick_ip) || die "172.0.0.$RR_IP_FROM–172.0.0.250 没有空闲地址，无法给 $NAME 分配 rr 容器 IP"
+    pull_rr_image
+    info "启动 rr-$NAME 容器（$RR_IP:$RR_PORT）"
+    # 站点根直接挂到 /var/www/html：镜像的 WORKDIR 与 CMD（rr serve -c /var/www/html/.rr.yaml）
+    # 都按这个路径写，psr-worker.php 的 const APP_ROOT 也就等于 /var/www/html
+    docker run -d --name "rr-$NAME" --restart=always \
+        --network "$NET_NAME" --ip "$RR_IP" \
+        -v "$PROJ:/var/www/html" \
+        -v "$BASE_DIR/etc/php/php.ini:/usr/local/etc/php/php.ini" \
+        -v "$BASE_DIR/log/php:/home/log" \
+        "$RR_IMAGE" >/dev/null
+    RR_CONTAINER="rr-$NAME"
+}
 
 CONF="$CONF_DIR/$NAME.conf"
 [ -d "$CONF_DIR" ] || die "缺少 $CONF_DIR，请在完整的 dnmmp 目录内运行本脚本"
@@ -145,7 +238,7 @@ add_hosts() {
 }
 
 write_conf() {
-    local cert_block
+    local cert_block php_block
     if [ -n "$LOCAL_MODE" ]; then
         cert_block=$(cat <<'CERT'
 	ssl_certificate     /etc/nginx/ssl/local.pem;
@@ -161,9 +254,45 @@ CERT
 CERT
 )
     fi
+    if [ "$BACKEND" = rr ]; then
+        php_block=$(cat <<PROXY
+	# PHP 后端是本站点的 RoadRunner 容器（一站一容器），反代而非 fastcgi。
+	# Host 必须透传：RR 用它拼绝对 URI；PATH_INFO 不用给，框架路由读的是 REQUEST_URI。
+	location ~ \.php(.*)\$  {
+		try_files		\$uri = 404;
+		proxy_pass     http://$RR_IP:$RR_PORT;
+		proxy_http_version 1.1;
+		proxy_set_header Host              \$host;
+		proxy_set_header X-Real-IP         \$remote_addr;
+		proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;
+		# 证书在 nginx 终结，RR 自己看到的恒是 http；psr-worker.php 靠这个头定协议
+		proxy_set_header X-Forwarded-Proto \$scheme;
+		# 与 http 级 fastcgi_*_timeout 对齐；.rr.yaml 的 supervisor.exec_ttl 要与之一致
+		proxy_connect_timeout 30s;
+		proxy_send_timeout    300s;
+		proxy_read_timeout    300s;
+	}
+PROXY
+)
+    else
+        php_block=$(cat <<FCGI
+	location ~ \.php(.*)\$  {
+		try_files		\$uri = 404;
+		fastcgi_pass   $FASTCGI_PASS;
+		fastcgi_index  index.php;
+		fastcgi_split_path_info  ^((?U).+\.php)(/?.+)\$;
+		fastcgi_param  SCRIPT_FILENAME  \$document_root\$fastcgi_script_name;
+		fastcgi_param  PATH_INFO  \$fastcgi_path_info;
+		fastcgi_param  PATH_TRANSLATED  \$document_root\$fastcgi_path_info;
+		include        fastcgi_params;
+	}
+FCGI
+)
+    fi
     cat > "$CONF" <<EOF
 # Generated by add-site.sh for $DOMAIN -- edit freely.
 # Re-running add-site.sh never overwrites an existing file.
+# PHP backend: $BACKEND_NOTE
 server {
 	listen       443 ssl;
 	server_name  $DOMAIN;
@@ -185,16 +314,7 @@ $cert_block
 		autoindex  off;
 		try_files \$uri \$uri/ /index.php?_url=\$uri&\$args;
 	}
-	location ~ \.php(.*)\$  {
-		try_files		\$uri = 404;
-		fastcgi_pass   $FASTCGI_PASS;
-		fastcgi_index  index.php;
-		fastcgi_split_path_info  ^((?U).+\.php)(/?.+)\$;
-		fastcgi_param  SCRIPT_FILENAME  \$document_root\$fastcgi_script_name;
-		fastcgi_param  PATH_INFO  \$fastcgi_path_info;
-		fastcgi_param  PATH_TRANSLATED  \$document_root\$fastcgi_path_info;
-		include        fastcgi_params;
-	}
+$php_block
 }
 EOF
     CREATED_FILES+=("$CONF")
@@ -245,6 +365,15 @@ cleanup_created() {
     for f in ${CREATED_FILES[@]+"${CREATED_FILES[@]}"}; do
         rm -f "$f"
     done
+    # rr 容器若是本次新建的，配置回滚就一并删掉，别留一个没人反代的常驻进程
+    if [ -n "$RR_CONTAINER" ]; then
+        if docker rm -f "$RR_CONTAINER" >/dev/null 2>&1; then
+            info "已删除本次新建的容器 $RR_CONTAINER"
+        else
+            warn "容器 $RR_CONTAINER 删除失败，请手工执行：docker rm -f $RR_CONTAINER"
+        fi
+        RR_CONTAINER=
+    fi
 }
 
 # nginx 容器在跑才自检+重载；没跑就留给下次启动，配置照样写好。
@@ -277,8 +406,17 @@ if [ -z "$SKIP_CONF" ]; then
         check_acme_mounts
         write_acme_base
     fi
+    # rr 后端要先有容器和地址，write_conf 才能把它写进 proxy_pass
+    if [ "$BACKEND" = rr ]; then
+        ensure_rr_container
+        BACKEND_NOTE="rr (container rr-$NAME, $RR_IP:$RR_PORT)"
+    else
+        BACKEND_NOTE=fpm
+    fi
     write_conf
     reload_nginx
+elif [ "$BACKEND" = rr ] && ! grep -q '^# PHP backend: rr' "$CONF" 2>/dev/null; then
+    warn "$CONF 是按 fpm 后端生成的，本次没有改动它。要切到 rr：删掉该文件后重跑 ADD_SITE_BACKEND=rr ./bin/add-site.sh $NAME"
 fi
 if [ -n "$LOCAL_MODE" ]; then
     add_hosts
@@ -299,6 +437,17 @@ fi
 cat <<EOF
 
 站点目录：$DOCROOT（容器内 $CONTAINER_ROOT）
+PHP 后端：$BACKEND_NOTE
 访问地址：https://$DOMAIN/（http://$DOMAIN/ 自动跳转 https）
 $CERT_NOTE
 EOF
+if [ "$BACKEND" = rr ]; then
+    cat <<EOF
+
+rr 容器：rr-$NAME，配置在项目根 $PROJ/.rr.yaml（容器内 /var/www/html/.rr.yaml）
+  改 .rr.yaml 必须重启容器才生效（RR 不热加载配置）：docker restart rr-$NAME
+  改 PHP 代码：worker 常驻，是否立刻生效取决于 opcache（镜像 php-cli.ini 里 opcache.enable_cli=1），
+  要稳就 docker restart rr-$NAME
+  看 worker 日志：docker logs rr-$NAME ；装依赖：docker exec xqkeji composer install -d /home/www/$REL
+EOF
+fi

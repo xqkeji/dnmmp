@@ -9,6 +9,8 @@ set -euo pipefail
 NET_NAME=xqkeji-net
 NET_SUBNET=172.0.0.0/24
 CONTAINERS=(nginx mysql mongo xqkeji)
+# 站点级 RoadRunner 容器（一站一个，命名 rr-<站点>）由 bin/add-site.sh 按需创建，
+# 不在上面的固定清单里，见下方枚举
 
 BASE_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd "$BASE_DIR"
@@ -23,6 +25,11 @@ if ! docker network inspect "$NET_NAME" >/dev/null 2>&1; then
     docker network create --subnet "$NET_SUBNET" "$NET_NAME" >/dev/null
     info "已创建网络 $NET_NAME ($NET_SUBNET)"
 fi
+
+# 补齐网络上已有的 rr-<站点> 容器；没有 rr 站点时这段是空的
+while IFS= read -r c; do
+    [ -n "$c" ] && CONTAINERS+=("$c")
+done < <(docker ps -a --filter "network=$NET_NAME" --format '{{.Names}}' 2>/dev/null | grep '^rr-' || true)
 
 FOUND=0
 for c in "${CONTAINERS[@]}"; do
