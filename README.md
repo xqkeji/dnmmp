@@ -186,7 +186,8 @@ nginx 默认通过 `fastcgi_pass 172.0.0.10:9000` 把 PHP 请求转给 xqkeji �
 
 | 目录 | 用途 | 容器内路径 |
 | --- | --- | --- |
-| `www/default/` | 站点根目录 | `/home/www/default` |
+| `www/default/` | 默认站点根目录，对应 `https://127.0.0.1/`、`https://localhost/`（`default_server`，也是未匹配域名的兜底），不放项目 | `/home/www/default` |
+| `www/<站点>/` | 项目站点根目录（`add-site` 的默认位置） | `/home/www/<站点>` |
 | `code/` | 框架代码 | `/home/code` |
 | `data/mysql/`、`data/mongo/` | 数据库数据 | `/var/lib/mysql`、`/data/db` |
 | `backup/` | 数据库逻辑备份（`db.sh` 生成，按年-月分目录） | 不挂载 |
@@ -235,12 +236,12 @@ FORCE=1 ./ssl.sh
 
 ```bash
 ./bin/add-site.sh crm                                  # 项目目录默认 www/crm
-./bin/add-site.sh crm "/path/to/dnmmp/www/default/crm"  # 也可显式指定
+./bin/add-site.sh crm "/path/to/dnmmp/www/crm"         # 也可显式指定（仍要在 www/ 下）
 ```
 
 ```bat
 win.bat site crm
-win.bat site crm "D:\dnmmp\www\default\crm"
+win.bat site crm "D:\dnmmp\www\crm"
 ```
 
 命令会**交互询问站点域名**（两平台行为一致）：
@@ -251,7 +252,7 @@ win.bat site crm "D:\dnmmp\www\default\crm"
 
 本地路径做三件事（与旧版一致）：
 
-1. 生成 `etc/nginx/conf.d/<name>.conf`：443 ssl（证书用 `etc/nginx/ssl/local.pem`）、`server_name <域名>`、`error_log /home/log/<name>.log`、PHP 转发 `172.0.0.10:9000`（rr 后端换成反代本站点的 `rr-<域名>` 容器，见下面「PHP 后端」），并带上 `asset/`、`upload/` 目录禁止执行 PHP 的规则。root 写的是容器内路径：宿主机 `www/` 就是容器 `/home/www/`，所以**项目必须放在 `www/` 下**，脚本自己换算，放在外面直接报错。站点入口目录是 `<项目目录>/www`，不存在就报错，不写任何配置。
+1. 生成 `etc/nginx/conf.d/<name>.conf`：443 ssl（证书用 `etc/nginx/ssl/local.pem`）、`server_name <域名>`、`error_log /home/log/<name>.log`、PHP 转发 `172.0.0.10:9000`（rr 后端换成反代本站点的 `rr-<域名>` 容器，见下面「PHP 后端」），并带上 `asset/`、`upload/` 目录禁止执行 PHP 的规则。root 写的是容器内路径：宿主机 `www/` 就是容器 `/home/www/`，所以**项目必须放在 `www/` 下**，脚本自己换算，放在外面直接报错。约定放在 `www/<name>`：放进 `www/default/` 里时，默认站点那条 `server_name _` 的 root 就是 `/home/www/default`，同一份代码会多一条 `https://127.0.0.1/<name>/` 的访问入口（实测走的正是默认站点的 php-fpm，框架入口照样执行、出错时把绝对路径和堆栈打给访问者），脚本会警告。站点入口目录是 `<项目目录>/www`，不存在就报错，不写任何配置。
 2. 宿主机 hosts 追加 `127.0.0.1 <域名>`。Linux / macOS 没有写权限时走 `sudo`；Windows 先直接写，被拒绝就弹一次 UAC 提权重试。
 3. `docker exec nginx nginx -t` 通过后 `docker exec nginx nginx -s reload`。nginx 容器没在跑就跳过重载，下次启动自然用新配置。
 
@@ -293,15 +294,22 @@ rr 与 fpm 的差别只有 nginx 那个 `location ~ \.php` 指向哪里：fpm �
 
 - **一站一容器**：RoadRunner 3.3.2 没有具名插件实例——`container/plugins.go` 只把 http 插件注册一次，插件 `Init()` 只读 `http` 这一个配置段，官方 63 KB 的配置样例里也没有任何带点的插件实例键。所以一个 rr 进程只能有一个 http pool、只能服务一个站点；容器名 `rr-<站点>`，由 `add-site.sh` 按需创建，`install.sh` 不管它（没 rr 站点就不占那几百 MB）。
 - **前置条件**（缺任一直接被脚本拦下）：站点根有 `psr-worker.php` 和 `.rr.yaml`（`xqkeji/fast-admin` 骨架自带，随 `composer create-project` 落到项目根）、`vendor/autoload.php` 已存在。依赖要在容器里装：`docker exec xqkeji composer install -d /home/www/<站点>`。
-- **容器**：镜像默认 `xqkeji/rr-xqkeji`（`RR_IMAGE` 可覆盖），站点根挂到 `/var/www/html`——正好是镜像 `CMD rr serve -c /var/www/html/.rr.yaml` 的路径，`php.ini` 与 `log/php` 与 xqkeji 容器同源。地址在 `172.0.0.11`–`172.0.0.250` 里挑第一个空闲的（172.0.0.2 是 nginx、10 是 xqkeji、100 是 mongo、200 是 mysql）；已有 `rr-<站点>` 就复用它的地址，重跑不换 IP。只监听容器网段，不发布宿主机端口。
+- **容器**：镜像默认 `xqkeji/rr-xqkeji`（`RR_IMAGE` 可覆盖），站点根挂到 `/var/www/html`——正好是镜像 `CMD rr serve -c /var/www/html/.rr.yaml` 的路径。其余挂载与 xqkeji（fpm）容器逐条对齐（`code/` → `/home/code`、`etc/php/php.ini`、`log/php` → `/home/log`）：rr-xqkeji 就是 xqkeji 镜像加一层 rr 二进制，两套后端看到的目录不该有差别；静态文件仍由 nginx 发，所以 rr 容器不挂 `www/`。地址在 `172.0.0.11`–`172.0.0.250` 里挑第一个空闲的（172.0.0.2 是 nginx、10 是 xqkeji、100 是 mongo、200 是 mysql）；已有 `rr-<站点>` 就复用它的地址，重跑不换 IP。只监听容器网段，不发布宿主机端口。
 - **配置回滚**：`nginx -t` 不通过时，本次新建的 conf 与 rr 容器一起删掉，不留一个没人反代的常驻进程。
 - **已是 fpm 的站点想切 rr**：脚本只警告、不改动既有 conf（可能已被手工改过）。删掉 `etc/nginx/conf.d/<name>.conf` 再带 `ADD_SITE_BACKEND=rr` 重跑。
 - **改配置 / 改代码**：RR 不热加载 `.rr.yaml`，改完必须 `docker restart rr-<站点>`；改 PHP 代码是否立刻生效取决于 opcache（镜像里 `opcache.enable_cli=1`），要稳就同样重启容器。日志 `docker logs rr-<站点>`。
 - **启停**：`./start.sh` / `./stop.sh` 与 `win.bat start` / `win.bat stop` 会枚举 `xqkeji-net` 上的 `rr-*` 一起处理，不用记容器名。
 - **超时对齐**：nginx 侧 `proxy_read_timeout 300s`（与 http 级 `fastcgi_read_timeout` 同值），站点 `.rr.yaml` 的 `http.pool.supervisor.exec_ttl` 要与之一致，否则 RR 先杀 worker、nginx 拿到半截响应。
+- **上传临时目录**：`.rr.yaml` 的 `http.uploads.dir`（骨架里是 `runtime/rr-uploads`）RR 不会自动创建，缺目录时上传请求照样返回 200 但文件已被丢弃，日志里只有一行 `error opening the file`。`psr-worker.php` 起进程时自建，站点不必预先准备该目录。
 
-> **当前可用性**（实测）：Docker Hub 上已发布的 `xqkeji/rr-xqkeji` 镜像里那份 `xqkeji.so` 还是 1.3.9 —— `strings xqkeji.so | grep toPsrResponse` 零命中，而常驻出口 `Response::toPsrResponse()` 是 1.3.10 才有的。也就是说**站点、反代、容器这套现在是通的，跑起来还差一个 1.3.11 的镜像**。
+> **可用性**（实测）：rr 站点跑 `xqkeji/rr-xqkeji`（默认 `latest`；自 v1.3.10 起的镜像都带常驻出口 `Response::toPsrResponse()`），站点、反代、容器这套是通的。
 > 框架侧的常驻改造见 `xqkeji/php-xqkeji` 仓库 README 的「RoadRunner 镜像说明」。
+
+**与 fpm 后端的差异**（同一站点两套后端逐请求实测）：
+
+- **docroot 里的独立 `.php` 不再被执行**。fpm 下 nginx 把任意 `.php` 交给 fastcgi，`www/phpinfo.php`、临时探针这类文件能直接跑；rr 下 `location ~ \.php` 整段反代给本站 worker，`psr-worker.php` 用固定的 `APP_ROOT` 只认框架路由，`/phpinfo.php` 走到路由解析即 500（`The request url:/phpinfo.php not found`）。要从 rr 站点取同类信息，就在框架里挂个路由，别指望文件路径。
+- **错误页详略不同**：fpm 下未捕获异常由框架渲染成 HTML（HTTP 常是 200），rr 下由桥接捕获，回 500 + `text/plain`（`XQ_DEVELOP` 打开时带堆栈），异常详情不再混进正常页面。
+- **会话禁缓存头由桥接补齐**：fpm 下 `session_start()` 经 SAPI 发出的 `Expires` / `Cache-Control: no-store, no-cache, must-revalidate` / `Pragma: no-cache` 三个头，纯 cli 里没人发，`psr-worker.php` 在会话已启动且框架未自设同名头时补上，rr 与 fpm 的响应头实测一致；差别只剩 `X-Powered-By: PHP/x.y.z` —— rr 侧不出现，属泄露减少而非功能缺失。
 
 ## 重复执行、停止与启动
 

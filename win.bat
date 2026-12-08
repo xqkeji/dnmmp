@@ -735,6 +735,16 @@ set "REL="
 for /f "delims=" %%r in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "$p=$env:AS_PROJ; $b=$env:AS_WWW; if($p.StartsWith($b,[System.StringComparison]::OrdinalIgnoreCase)){ $p.Substring($b.Length).Replace([char]92,[char]47) }"') do set "REL=%%r"
 if not defined REL goto :site_outside
 set "CONTAINER_ROOT=/home/www/%REL%/www"
+REM Sites go in www\<name>, not inside www\default: the default vhost's root IS
+REM /home/www/default, so a project nested there gets a second, unintended entry
+REM point (https://127.0.0.1/<sub>/...). Warn only - the vhost still works.
+set "NESTED="
+if /i "!REL:~0,8!"=="default/" set "NESTED=1"
+if defined NESTED (
+  set "SUB=!REL:default/=!"
+  set "MSG=[警告] 项目放在 www\default 下面（!REL!）：默认站点的 root 就是 /home/www/default，同一份代码还能从 https://127.0.0.1/!SUB!/ 访问到；约定是放在 %BASE%\www\%NAME%"
+  echo !MSG!
+)
 REM PHP backend, chosen by the same env var as bin/add-site.sh:
 REM   fpm (default) nginx fastcgi_pass -> php-fpm inside the xqkeji container
 REM   rr            nginx proxy_pass   -> a per-site RoadRunner container named rr-<site>
@@ -910,7 +920,10 @@ REM container, 2 nginx, 100 mongo, 200 mysql). The JSON is parsed by PowerShell
 REM instead of a Go template: cmd quoting around {{...}} is fragile, and the
 REM command text only ever sees fixed literals.
 set "RR_IP="
-for /f "delims=" %%i in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "$used=@(); $j=(docker network inspect xqkeji-net 2^>^$null) -join '' ^| ConvertFrom-Json; if($j.Containers){$used=@($j.Containers.PSObject.Properties.Value.IPv4Address)}; $free=11..250 ^| Where-Object {$used -notcontains ('172.0.0.'+$_+'/24')} ^| Select-Object -First 1; if($free){'172.0.0.'+$free}"') do set "RR_IP=%%i"
+REM Carets are NOT escapes inside the double-quoted -Command string: cmd passes
+REM them through verbatim, PowerShell then fails to parse and RR_IP stays empty.
+REM So the command below is written pipe-free and redirect-free instead.
+for /f "delims=" %%i in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "$used=@(); $txt=(docker network inspect xqkeji-net) -join ''; if($txt.Length -gt 2){ $j=ConvertFrom-Json $txt; if($j.Containers){ $used=@($j.Containers.PSObject.Properties.Value.IPv4Address) } }; for($n=11;$n -le 250;$n++){ if($used -notcontains ('172.0.0.'+$n+'/24')){ '172.0.0.'+$n; break } }"') do set "RR_IP=%%i"
 if not defined RR_IP (
   set "MSG=[错误] 172.0.0.11-172.0.0.250 没有空闲地址，无法给 %NAME% 分配 rr 容器 IP"
   echo !MSG!
@@ -929,9 +942,13 @@ if errorlevel 1 (
 )
 set "MSG=启动 rr-%NAME% 容器（!RR_IP!:8080）"
 echo !MSG!
+REM rr-xqkeji is the xqkeji image plus the rr binary, so the mount table matches the
+REM fpm container: code/ and log/php keep the same container paths. Only the site
+REM root moves to /var/www/html; static files stay on the nginx side (/home/www).
 docker run -d --name rr-%NAME% --restart=always ^
   --network xqkeji-net --ip !RR_IP! ^
   -v "%PROJ%:/var/www/html" ^
+  -v "%BASE%\code:/home/code" ^
   -v "%BASE%\etc\php\php.ini:/usr/local/etc/php/php.ini" ^
   -v "%BASE%\log\php:/home/log" ^
   %RR_IMAGE% >nul
@@ -991,10 +1008,13 @@ if not "!BACKEND!"=="rr" goto :site_php_fpm
 REM rr: plain HTTP reverse proxy to the site's RoadRunner container. Host must be
 REM forwarded (RR builds the absolute URI from it); PATH_INFO is not needed
 REM because the framework routes on REQUEST_URI.
+REM proxy_pass needs the trailing $request_uri: the try_files above internally
+REM rewrites to /index.php, and without it RR would receive the REWRITTEN uri,
+REM which the framework cannot route ("The request url:/index.php not found").
 >> "%CONF%" echo 	# rr backend: container rr-%NAME% at !RR_IP!:8080, plain HTTP proxy (not fastcgi)
 >> "%CONF%" echo 	location ~ \.php(.*)$  {
 >> "%CONF%" echo 		try_files		$uri = 404;
->> "%CONF%" echo 		proxy_pass     http://!RR_IP!:8080;
+>> "%CONF%" echo 		proxy_pass     http://!RR_IP!:8080$request_uri;
 >> "%CONF%" echo 		proxy_http_version 1.1;
 >> "%CONF%" echo 		proxy_set_header Host              $host;
 >> "%CONF%" echo 		proxy_set_header X-Real-IP         $remote_addr;

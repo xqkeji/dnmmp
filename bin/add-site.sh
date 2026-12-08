@@ -79,7 +79,7 @@ usage() {
       PHP 后端用环境变量选：ADD_SITE_BACKEND=rr 走本站点独立的 RoadRunner 容器
       （默认 fpm，即 nginx 反代 xqkeji 容器的 php-fpm）
       例：./bin/add-site.sh crm
-          ./bin/add-site.sh crm "$BASE_DIR/www/default/crm"
+          ./bin/add-site.sh crm "$BASE_DIR/www/crm"
           ADD_SITE_BACKEND=rr ./bin/add-site.sh crm
 EOF
     exit 1
@@ -101,6 +101,12 @@ case "$PROJ" in
     *) die "项目必须放在 $BASE_DIR/www 下，nginx/php 容器只挂载了 www：$PROJ" ;;
 esac
 CONTAINER_ROOT="/home/www/$REL/www"
+
+# 站点约定放在 www/<name>，不要塞进 www/default 里：默认站点的 root 就是 /home/www/default，
+# 项目放在它下面等于同一份代码又多一条任何人都能走到的入口（https://127.0.0.1/<子路径>/...）。
+case "$REL" in
+    default/*) warn "项目放在 www/default 下面（$REL）：默认站点（server_name _）的 root 就是它，同一份代码还能从 https://127.0.0.1/${REL#default/}/ 访问到；约定是放在 $BASE_DIR/www/$NAME" ;;
+esac
 
 # ---- rr 后端：项目自检 + 站点容器 ----
 # rr 与 fpm 的差别只有 nginx 的 php location 指向哪里，站点目录、证书、hosts 逻辑全部共用。
@@ -158,10 +164,13 @@ ensure_rr_container() {
     pull_rr_image
     info "启动 rr-$NAME 容器（$RR_IP:$RR_PORT）"
     # 站点根直接挂到 /var/www/html：镜像的 WORKDIR 与 CMD（rr serve -c /var/www/html/.rr.yaml）
-    # 都按这个路径写，psr-worker.php 的 const APP_ROOT 也就等于 /var/www/html
+    # 都按这个路径写，psr-worker.php 的 const APP_ROOT 也就等于 /var/www/html。
+    # 其余挂载与 xqkeji（fpm）容器对齐——rr-xqkeji 就是那个镜像多加一层 rr 二进制，
+    # code/（框架代码，容器内 /home/code）与 log/php 保持同路径，否则两套后端看到的目录不一样。
     docker run -d --name "rr-$NAME" --restart=always \
         --network "$NET_NAME" --ip "$RR_IP" \
         -v "$PROJ:/var/www/html" \
+        -v "$BASE_DIR/code:/home/code" \
         -v "$BASE_DIR/etc/php/php.ini:/usr/local/etc/php/php.ini" \
         -v "$BASE_DIR/log/php:/home/log" \
         "$RR_IMAGE" >/dev/null
@@ -258,9 +267,11 @@ CERT
         php_block=$(cat <<PROXY
 	# PHP 后端是本站点的 RoadRunner 容器（一站一容器），反代而非 fastcgi。
 	# Host 必须透传：RR 用它拼绝对 URI；PATH_INFO 不用给，框架路由读的是 REQUEST_URI。
+	# proxy_pass 必须带 $request_uri：上面 try_files 把请求内部重写到 /index.php，
+	# 不带它转给 RR 的就是重写后的 URI，框架按原始路径路由会全站「url:/index.php not found」。
 	location ~ \.php(.*)\$  {
 		try_files		\$uri = 404;
-		proxy_pass     http://$RR_IP:$RR_PORT;
+		proxy_pass     http://$RR_IP:$RR_PORT\$request_uri;
 		proxy_http_version 1.1;
 		proxy_set_header Host              \$host;
 		proxy_set_header X-Real-IP         \$remote_addr;
