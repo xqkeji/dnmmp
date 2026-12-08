@@ -24,6 +24,9 @@ REM   Restore: win.bat restore-upload <archive> [--force] (Git Bash required).
 REM Self-upgrade from the latest GitHub tag: win.bat upgrade
 REM   (force / backup-data / --local <zip> supported; see bin\upgrade.ps1).
 REM Register one site: win.bat site <name> [project-dir]  (vhost + reload).
+REM Create a project and register it: win.bat new <name> [project-dir]
+REM   (composer create-project inside the xqkeji container with the mongo answers
+REM   piped to the install hook, then the same registration as win.bat site).
 REM   Interactive domain: default <name>.xqkeji.dev = mkcert cert + hosts entry;
 REM   any other domain = ACME auto-issued Let's Encrypt cert (no hosts entry).
 REM   ADD_SITE_DOMAIN=<fqdn> overrides the prompt (scripts / hooks).
@@ -43,6 +46,7 @@ set "TAG_mongo="
 set "TAG_xqkeji="
 REM win.bat site <name> [project-dir] -- register one local site without
 REM redeploying: nginx vhost + hosts entry + reload. See :add_site below.
+if /i "%~1"=="new" goto :new_project
 if /i "%~1"=="site" goto :add_site
 if /i "%~1"=="start" goto :start_env
 if /i "%~1"=="stop" goto :stop_env
@@ -1299,6 +1303,289 @@ REM ---- keep the lines above this label 100% ASCII (see :add_site).
 REM ----
 REM ----
 :site_fail
+exit /b 1
+
+REM ===================== create a project (win.bat new) =====================
+REM win.bat new <name> [project-dir] -- one command for what used to be three:
+REM   1. composer create-project inside the php container, with the mongo
+REM      answers piped to the skeleton install hook,
+REM   2. the site registration, done by CALLing :add_site with exactly the
+REM      argument shape a user would type, so no vhost/hosts/rr logic is
+REM      duplicated here.
+REM The step this removes is going back to the host by hand: the hook looks for
+REM win.bat next to the project, cannot find it inside the container (only www\
+REM is mounted) and prints this very command instead.
+REM app\composer\Install.php asks five questions with plain readline() calls.
+REM readline() returns false at EOF, so piping nothing silently takes every
+REM default -- and the default host localhost is the php container itself, which
+REM has no mongo, so the hook's retry loop never ends. Hence the answers always
+REM come from the live environment: the mongo container's address plus its
+REM MONGO_INITDB_ROOT_* variables (its Config.Cmd string root:xxxxxx is mongosh's
+REM own connection string, not a credential). The answer file is written with LF
+REM endings on purpose: readline() splits a CRLF line into the value plus one
+REM empty read, which shifts every answer one question down (observed, and the
+REM hook's trim() cannot undo it).
+REM MONGO_HOST overrides the address (bare host, the port stays MONGO_PORT),
+REM NEW_DB the database name (default <name>_db), NEW_PACKAGE the skeleton
+REM package, NEW_DRY_RUN=1 prints the commands instead of running them.
+REM ADD_SITE_BACKEND / ADD_SITE_DOMAIN are read by :add_site as usual.
+REM bin\new.sh is the Linux/macOS twin.
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:new_project
+set "NAME=%~2"
+set "RAW_TAIL=%*"
+set "RAW_FLAG=%~2"
+set "RAW_STOP="
+set "RAW_VALUE="
+call :raw_value
+set "PROJ_ARG=!RAW_VALUE!"
+if not defined NAME goto :new_usage
+set "AS_NAME=%NAME%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "if($env:AS_NAME -match '^[A-Za-z0-9][A-Za-z0-9-]*$'){exit 0}else{exit 1}"
+if errorlevel 1 goto :site_bad_name
+if not exist "%BASE%\www" goto :new_no_www
+if defined PROJ_ARG (
+  for %%i in ("%PROJ_ARG%") do set "PROJ=%%~fi"
+) else (
+  set "PROJ=%BASE%\www\%NAME%"
+)
+set "AS_PROJ=%PROJ%"
+set "AS_WWW=%BASE%\www\"
+set "REL="
+for /f "delims=" %%r in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "$p=$env:AS_PROJ; $b=$env:AS_WWW; if($p.StartsWith($b,[System.StringComparison]::OrdinalIgnoreCase)){ $p.Substring($b.Length).Replace([char]92,[char]47) }"') do set "REL=%%r"
+if not defined REL goto :site_outside
+set "CONTAINER_DIR=/home/www/%REL%"
+set "PACKAGE=xqkeji/fast-admin"
+if defined NEW_PACKAGE set "PACKAGE=!NEW_PACKAGE!"
+set "DB_NAME=%NAME%_db"
+if defined NEW_DB set "DB_NAME=!NEW_DB!"
+if not defined MONGO_PORT set "MONGO_PORT=27017"
+set "BACKEND=fpm"
+if defined ADD_SITE_BACKEND set "BACKEND=!ADD_SITE_BACKEND!"
+if not "!BACKEND!"=="fpm" if not "!BACKEND!"=="rr" goto :site_bad_backend
+mkdir "%PROJ%" >nul 2>&1
+set "HAS_FILE="
+for /f "delims=" %%f in ('dir /a /b /s "%PROJ%" 2^>nul') do set "HAS_FILE=1"
+if defined HAS_FILE goto :new_not_empty
+docker info >nul 2>&1
+if errorlevel 1 goto :new_no_docker
+set "PHP_RUN="
+for /f "delims=" %%i in ('docker inspect -f "{{.State.Running}}" xqkeji 2^>nul') do set "PHP_RUN=%%i"
+if not "!PHP_RUN!"=="true" goto :new_no_php
+set "MONGO_IP="
+if defined MONGO_HOST (
+  set "MONGO_IP=!MONGO_HOST!"
+  set "MSG= mongo 地址用 MONGO_HOST 指定的 !MONGO_IP!:!MONGO_PORT!"
+  echo !MSG!
+) else (
+  for /f "delims=" %%i in ('docker inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}" mongo 2^>nul') do set "MONGO_IP=%%i"
+  if not defined MONGO_IP goto :new_no_mongo
+)
+set "MONGO_USER="
+set "MONGO_PASS="
+for /f "delims=" %%e in ('docker inspect -f "{{range .Config.Env}}{{println .}}{{end}}" mongo 2^>nul') do (
+  set "ENV_LINE=%%e"
+  call :new_mongo_env
+)
+set "NEW_A1=!MONGO_IP!"
+set "NEW_A2=!MONGO_PORT!"
+set "NEW_A3=!DB_NAME!"
+set "NEW_A4=!MONGO_USER!"
+set "NEW_A5=!MONGO_PASS!"
+set "NEW_ANS=%TEMP%\dnmmp-new-answers-%RANDOM%.txt"
+if defined NEW_DRY_RUN goto :new_dry_run
+REM Five answers, LF separated, handed over as environment variables so no value
+REM is ever part of the command text. The -join needs its own parentheses: -join
+REM binds looser than +, so without them the separator is two line feeds and every
+REM answer lands one prompt late.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[IO.File]::WriteAllText($env:NEW_ANS,((@($env:NEW_A1,$env:NEW_A2,$env:NEW_A3,$env:NEW_A4,$env:NEW_A5) -join [char]10)) + [char]10)"
+call :new_probe || goto :new_failed
+set "MSG=在 php 容器里创建项目：!PACKAGE! -> xqkeji:!CONTAINER_DIR!"
+echo !MSG!
+docker exec -i xqkeji composer create-project !PACKAGE! !CONTAINER_DIR! < "!NEW_ANS!"
+if errorlevel 1 goto :new_create_failed
+del "!NEW_ANS!" >nul 2>&1
+call :new_verify || goto :new_no_index
+if not "!BACKEND!"=="rr" goto :new_site
+set "MSG=rr 后端：在容器里安装项目依赖"
+echo !MSG!
+docker exec xqkeji composer install -d !CONTAINER_DIR! --no-interaction
+if errorlevel 1 goto :new_deps_failed
+:new_site
+set "MSG=登记站点"
+echo !MSG!
+call :add_site site "!NAME!" "!PROJ!"
+if errorlevel 1 goto :new_failed
+echo ==============================================================
+set "MSG= 项目目录：!PROJ!（容器内 !CONTAINER_DIR!）"
+echo !MSG!
+set "MSG= 数据库：!MONGO_IP!:!MONGO_PORT!，库名 !DB_NAME!（钩子把答案原样写进 config\container.php）"
+echo !MSG!
+set "MSG= 进容器：docker exec -it xqkeji bash ；依赖日志：docker logs xqkeji"
+echo !MSG!
+echo ==============================================================
+exit /b 0
+REM ===================== helper :new_mongo_env =====================
+REM One env line of the mongo container. Both keys are 27 characters with the
+REM '=', so the same offset strips either prefix.
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:new_mongo_env
+if "!ENV_LINE:~0,27!"=="MONGO_INITDB_ROOT_USERNAME=" set "MONGO_USER=!ENV_LINE:~27!"
+if "!ENV_LINE:~0,27!"=="MONGO_INITDB_ROOT_PASSWORD=" set "MONGO_PASS=!ENV_LINE:~27!"
+exit /b 0
+REM ===================== helper :new_probe =====================
+REM The pre-flight must run BEFORE create-project: the hook's retry loop is an
+REM unbounded while(true), and an unreachable address fed into it never comes
+REM back (a bare readline() is not covered by --no-interaction either). The check
+REM is the framework's own: a MongoDB Manager plus listCollections, run by the php
+REM container so it tests the route the project will actually take. The DSN goes in
+REM as an argument because with php -r the argv[0] slot holds "Standard input code".
+REM A timeout below the driver's 30s default keeps a dead mongo from stalling the
+REM script. exit /b 1 means "definitely unreachable"; a broken php or driver in the
+REM image only warns, because that is not the project's problem.
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:new_probe
+set "PROBE_AUTH="
+if defined MONGO_USER set "PROBE_AUTH=!MONGO_USER!:!MONGO_PASS!@"
+set "PROBE_DSN=mongodb://!PROBE_AUTH!!MONGO_IP!:!MONGO_PORT!/?serverSelectionTimeoutMS=800"
+set "PROBE_OUT=%TEMP%\dnmmp-new-probe-%RANDOM%.txt"
+docker exec xqkeji php -d display_errors=0 -r "try{$m=new MongoDB\Driver\Manager($argv[1]);$m->executeCommand('admin',new MongoDB\Driver\Command(['listCollections'=>1]));echo 'PROBE_OK';}catch(Throwable $e){echo 'PROBE_FAIL '.$e->getMessage();exit(1);}" "!PROBE_DSN!" > "!PROBE_OUT!" 2>&1
+set "PROBE_RC=!ERRORLEVEL!"
+findstr /m /c:"PROBE_OK" "!PROBE_OUT!" >nul 2>&1
+if not errorlevel 1 goto :new_probe_done
+type "!PROBE_OUT!"
+del "!PROBE_OUT!" >nul 2>&1
+if not "!PROBE_RC!"=="1" goto :new_probe_warn
+set "MSG=[错误] 容器里连不上 mongo（!MONGO_IP!:!MONGO_PORT!）：骨架的安装钩子会卡在重试循环里出不来，所以这里先拦住。请确认 mongo 容器在跑（win.bat start、docker logs mongo），mongo 不在本环境就用 set MONGO_HOST=<地址> 后重跑"
+echo !MSG!
+exit /b 1
+:new_probe_warn
+set "MSG=[警告] mongo 预检没能执行（容器里的 php 或 mongodb 扩展有问题？），继续创建项目"
+echo !MSG!
+del "!PROBE_OUT!" >nul 2>&1
+exit /b 0
+:new_probe_done
+del "!PROBE_OUT!" >nul 2>&1
+exit /b 0
+REM ===================== helper :new_verify =====================
+REM Checks the host-side files: config\container.php is what the app reads, and
+REM the answers only land there if the hook's question order is still the one this
+REM script feeds. Failures are warnings -- a project with a wrong config is still
+REM a project, and fixing one line is cheaper than re-running a download.
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:new_verify
+if not exist "%PROJ%\www\index.php" exit /b 1
+if not exist "%PROJ%\config\container.php" goto :new_verify_skip
+findstr /m /c:"!MONGO_IP!" "%PROJ%\config\container.php" >nul 2>&1
+if errorlevel 1 (
+  set "MSG=[警告] config\container.php 里没有 !MONGO_IP!：mongo 地址可能没喂进去，请核对项目里 app\composer\Install.php 的提问顺序"
+  echo !MSG!
+)
+findstr /m /c:"!DB_NAME!" "%PROJ%\config\container.php" >nul 2>&1
+if errorlevel 1 (
+  set "MSG=[警告] config\container.php 的 database 不是 !DB_NAME!：库名参数可能没喂进去，手工核对 !PROJ!\config\container.php"
+  echo !MSG!
+)
+:new_verify_skip
+exit /b 0
+REM ===================== new usage / errors =====================
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:new_dry_run
+echo NEW_DRY_RUN：只打印将要执行的命令，不创建任何东西
+echo docker exec -i xqkeji composer create-project !PACKAGE! !CONTAINER_DIR!
+echo 依次喂给安装钩子的五个答案：
+echo   !NEW_A1!
+echo   !NEW_A2!
+echo   !NEW_A3!
+echo   !NEW_A4!
+echo   !NEW_A5!
+if "!BACKEND!"=="rr" echo docker exec xqkeji composer install -d !CONTAINER_DIR! --no-interaction
+echo win.bat site !NAME! "!PROJ!"
+del "!NEW_ANS!" >nul 2>&1
+exit /b 0
+:new_usage
+set "MSG=用法：win.bat new <name> [project-dir]"
+echo !MSG!
+set "MSG=      在 php 容器里创建 xqkeji 项目（mongo 参数自动喂给安装钩子），建完调用 win.bat site 登记站点"
+echo !MSG!
+set "MSG=      project-dir 默认 %BASE%\www\<name>，必须放在 www\ 下（容器只挂载了 www）"
+echo !MSG!
+set "MSG=      例：win.bat new app1"
+echo !MSG!
+set "MSG=      set ADD_SITE_BACKEND=rr 用本站点独立的 RoadRunner 容器；NEW_DB 改库名（默认 <name>_db）；NEW_DRY_RUN=1 只看命令"
+echo !MSG!
+exit /b 1
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:new_no_www
+set "MSG=[错误] 缺少 %BASE%\www，请先运行 win.bat 部署环境"
+echo !MSG!
+exit /b 1
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:new_not_empty
+set "MSG=[错误] %PROJ% 不是空目录：composer create-project 只接受空目录，已建好的站点用 win.bat site %NAME%"
+echo !MSG!
+exit /b 1
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:new_no_docker
+set "MSG=[错误] Docker 未运行，请先启动 Docker Desktop 再创建项目"
+echo !MSG!
+exit /b 1
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:new_no_php
+set "MSG=[错误] 容器 xqkeji 没有在运行：先执行 win.bat start 或 win.bat"
+echo !MSG!
+exit /b 1
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:new_no_mongo
+set "MSG=[错误] 取不到 mongo 容器的地址（没部署 mongo 容器？）：先用 win.bat 部署环境，或用 set MONGO_HOST=<地址> 指定"
+echo !MSG!
+exit /b 1
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:new_create_failed
+set "MSG=[错误] composer create-project 失败，原因见上面的输出；半成品目录不会自动删：del /q /s %PROJ%"
+echo !MSG!
+del "!NEW_ANS!" >nul 2>&1
+exit /b 1
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:new_deps_failed
+set "MSG=[错误] 依赖安装失败：docker exec xqkeji composer install -d !CONTAINER_DIR!"
+echo !MSG!
+exit /b 1
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:new_no_index
+set "MSG=[错误] 创建后找不到站点入口 %PROJ%\www\index.php：进容器看产物 docker exec xqkeji ls -l !CONTAINER_DIR!"
+echo !MSG!
+exit /b 1
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
+:new_failed
 exit /b 1
 
 REM ===================== start / stop installed containers =====================

@@ -15,7 +15,7 @@ docker + nginx + mysql + mongodb + php 集成开发环境。
 
 `install.sh` 会自己判断操作系统，不需要再按系统挑脚本。
 
-脚本按「入口 + 分系统」组织：`install.sh` 是入口，负责识别系统、共用函数和部署容器；准备 Docker 的逻辑拆在 `os/linux.sh`（自动安装引擎）与 `os/macos.sh`（只检查、不安装），运行时由入口 `source` 加载，不能单独执行。发行版分派集中在 `os/linux.sh`，以后新增发行版只改这一个文件。本地 HTTPS 证书由独立的 `ssl.sh` 生成（可单独重跑），nginx 监听 443 并把 80 跳转到 443。日常启停用 `start.sh` / `stop.sh`（Windows：`win.bat start` / `win.bat stop`），只操作已安装的容器。数据库备份与导入用 `db.sh`（Windows：`win.bat backup` / `win.bat import`），见「数据库备份与导入」。环境程序自动升级用 `upgrade.sh`（Windows：`win.bat upgrade`），见「自动升级」。版本号以仓库根目录的 `VERSION` 文件为准。
+脚本按「入口 + 分系统」组织：`install.sh` 是入口，负责识别系统、共用函数和部署容器；准备 Docker 的逻辑拆在 `os/linux.sh`（自动安装引擎）与 `os/macos.sh`（只检查、不安装），运行时由入口 `source` 加载，不能单独执行。发行版分派集中在 `os/linux.sh`，以后新增发行版只改这一个文件。本地 HTTPS 证书由独立的 `ssl.sh` 生成（可单独重跑），nginx 监听 443 并把 80 跳转到 443。日常启停用 `start.sh` / `stop.sh`（Windows：`win.bat start` / `win.bat stop`），只操作已安装的容器。新建项目用 `new.sh`（Windows：`win.bat new`），见「创建项目」。登记单个站点用 `bin/add-site.sh`（Windows：`win.bat site`），见「新增站点」。数据库备份与导入用 `db.sh`（Windows：`win.bat backup` / `win.bat import`），见「数据库备份与导入」。环境程序自动升级用 `upgrade.sh`（Windows：`win.bat upgrade`），见「自动升级」。版本号以仓库根目录的 `VERSION` 文件为准。
 
 ## install.sh 做了什么
 
@@ -187,7 +187,7 @@ nginx 默认通过 `fastcgi_pass 172.0.0.10:9000` 把 PHP 请求转给 xqkeji �
 | 目录 | 用途 | 容器内路径 |
 | --- | --- | --- |
 | `www/default/` | 默认站点根目录，对应 `https://127.0.0.1/`、`https://localhost/`（`default_server`，也是未匹配域名的兜底），不放项目 | `/home/www/default` |
-| `www/<站点>/` | 项目站点根目录（`add-site` 的默认位置） | `/home/www/<站点>` |
+| `www/<站点>/` | 项目站点根目录（`new.sh` / `add-site` 的默认位置） | `/home/www/<站点>` |
 | `code/` | 框架代码 | `/home/code` |
 | `data/mysql/`、`data/mongo/` | 数据库数据 | `/var/lib/mysql`、`/data/db` |
 | `backup/` | 数据库逻辑备份（`db.sh` 生成，按年-月分目录） | 不挂载 |
@@ -229,6 +229,41 @@ FORCE=1 ./ssl.sh
 4. `conf.d` 整目录已挂载进 nginx，新增配置无需改 `install.sh`；已在跑的 nginx 执行 `docker exec nginx nginx -s reload` 即可生效（或重跑 `install.sh`）。
 
 `default.conf` 的 80/443 已显式设为 `default_server`，所以 `localhost`、`127.0.0.1` 及任何未匹配域名仍走默认站，只有 `crm.xqkeji.dev` 命中 CRM——避免 `crm.conf` 按字母序排在前面时抢走默认站。新增其它站点同理：写自己的 `server_name`，不要动 `default_server`。
+
+## 创建项目（一条命令建站）
+
+`./new.sh <name>`（Linux / macOS / WSL）与 `win.bat new <name>`（Windows）把「进容器 → `composer create-project` → 回宿主机登记站点」合成一步：在 xqkeji 容器里跑 composer，然后把建好的项目交给现成的 `bin/add-site.sh` / `win.bat site` 登记（**不重复实现**虚拟主机、证书、hosts、rr 那套逻辑，Windows 侧就是 `call :add_site`）。
+
+```bash
+./new.sh app1                                   # 建 www/app1 并登记 https://app1.xqkeji.dev/
+ADD_SITE_BACKEND=rr ./new.sh app1               # 顺便用 rr 后端（一站一个 rr-app1 容器）
+NEW_DRY_RUN=1 ./new.sh app1                     # 只打印将要执行的命令和五个答案
+```
+
+```bat
+win.bat new app1
+set ADD_SITE_BACKEND=rr&& win.bat new app1
+```
+
+为什么要在容器里跑 composer：`vendor/` 的产物跟平台相关（extension、二进制依赖），宿主机装的拿到容器里不一定能用；容器里的 composer 是镜像自带的（`xqkeji/xqkeji`，2.11 系）。
+
+骨架的安装钩子 `app/composer/Install.php` 会问五个问题（数据库地址 / 端口 / 库名 / 用户 / 密码），本脚本按顺序喂答案，答案来源是**当前环境**而不是写死的值：
+
+| 问题 | 取值 | 说明 |
+| --- | --- | --- |
+| 地址 | `docker inspect` 取 mongo 容器的网络地址（`172.0.0.100`） | 默认值 `localhost` 在容器里指 php 容器自己，连不上 |
+| 端口 | `27017`（`MONGO_PORT` 可覆盖） | 与地址分开问，喂 `ip:端口` 会拼成非法 URI |
+| 库名 | `<name>_db`（`NEW_DB` 可覆盖） | 钩子把答案**原样**写进 `config/container.php` 的 `database`，不加后缀 |
+| 用户 / 密码 | mongo 容器的 `MONGO_INITDB_ROOT_USERNAME/PASSWORD` 环境变量 | `docker inspect` 的 `Config.Cmd` 里那串 `root:xxxxxx` 是 mongosh 自己的连接串，不是凭据 |
+
+两个坑（都已实测）：
+
+- 钩子用的是裸 `readline()`，非交互 stdin 下返回 `false` 而不是空串，于是**五问全落到默认值**——默认值是 `localhost`，连不上 mongo，而它外面是无上限的 `while(true)` 重试循环，就永远转不出来（`--no-interaction` 也绕不开）。所以答案必须显式喂，脚本还要在创建**之前**先按框架自己的方式（`MongoDB\Driver\Manager` + `listCollections`）实测一次连通性，不通就直接报错拦下。
+- Windows 侧的答案文件必须是 **LF** 结尾：`readline()` 会把 `行内容\r\n` 读成「一次内容 + 一次空串」，于是每个答案都往后挪一问（第一问落回 `localhost`）。脚本用 PowerShell 写文件并显式用 `[char]10` 作分隔。
+
+建完会核对 `config/container.php` 里的地址与库名，对不上只警告——配置文件改一行比重下一遍依赖便宜。依赖装到一半失败不会自动删目录，`composer` 报的错在屏幕上。
+
+可选环境变量：`NEW_PACKAGE`（骨架包名与版本约束，默认 `xqkeji/fast-admin`，预发布版要写全 `xqkeji/fast-admin:1.2.0-beta1`）、`NEW_DB`、`MONGO_HOST`（mongo 不在本环境时指定地址；Windows 只填主机，端口用 `MONGO_PORT`）、`NEW_DRY_RUN=1`，以及透传给登记步骤的 `ADD_SITE_BACKEND` / `ADD_SITE_DOMAIN`。
 
 ## 新增站点（本地 / 公网域名）
 
@@ -275,7 +310,7 @@ win.bat site crm "D:\dnmmp\www\crm"
 
 新站点只写自己的 `server_name`，不碰 `default.conf` 的 `default_server`。
 
-fast-admin 用 `composer create-project` 建项目时会自动向上找到并执行本脚本。**在 php 容器里创建的项目看不到环境根目录**（容器只挂载了 `www`），这时脚本不执行、只打印提示，回到宿主机补上面那条命令即可。
+fast-admin 用 `composer create-project` 建项目时会自动向上找到并执行本脚本。**在 php 容器里创建的项目看不到环境根目录**（容器只挂载了 `www`），这时脚本不执行、只打印提示，回到宿主机补上面那条命令即可——用 `./new.sh` / `win.bat new` 建项目就不用手补，它本来就跑在宿主机上，建完直接调用本脚本。
 
 ### PHP 后端：fpm（默认）与 rr（RoadRunner 常驻）
 

@@ -267,7 +267,7 @@ CERT
         php_block=$(cat <<PROXY
 	# PHP 后端是本站点的 RoadRunner 容器（一站一容器），反代而非 fastcgi。
 	# Host 必须透传：RR 用它拼绝对 URI；PATH_INFO 不用给，框架路由读的是 REQUEST_URI。
-	# proxy_pass 必须带 $request_uri：上面 try_files 把请求内部重写到 /index.php，
+	# proxy_pass 必须带 \$request_uri：上面 try_files 把请求内部重写到 /index.php，
 	# 不带它转给 RR 的就是重写后的 URI，框架按原始路径路由会全站「url:/index.php not found」。
 	location ~ \.php(.*)\$  {
 		try_files		\$uri = 404;
