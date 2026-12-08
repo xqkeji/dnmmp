@@ -344,7 +344,9 @@ rr 与 fpm 的差别只有 nginx 那个 `location ~ \.php` 指向哪里：fpm �
 
 - **docroot 里的独立 `.php` 不再被执行**。fpm 下 nginx 把任意 `.php` 交给 fastcgi，`www/phpinfo.php`、临时探针这类文件能直接跑；rr 下 `location ~ \.php` 整段反代给本站 worker，`psr-worker.php` 用固定的 `APP_ROOT` 只认框架路由，`/phpinfo.php` 走到路由解析即 500（`The request url:/phpinfo.php not found`）。要从 rr 站点取同类信息，就在框架里挂个路由，别指望文件路径。
 - **错误页详略不同**：fpm 下未捕获异常由框架渲染成 HTML（HTTP 常是 200），rr 下由桥接捕获，回 500 + `text/plain`（`XQ_DEVELOP` 打开时带堆栈），异常详情不再混进正常页面。
-- **会话禁缓存头由桥接补齐**：fpm 下 `session_start()` 经 SAPI 发出的 `Expires` / `Cache-Control: no-store, no-cache, must-revalidate` / `Pragma: no-cache` 三个头，纯 cli 里没人发，`psr-worker.php` 在会话已启动且框架未自设同名头时补上，rr 与 fpm 的响应头实测一致；差别只剩 `X-Powered-By: PHP/x.y.z` —— rr 侧不出现，属泄露减少而非功能缺失。
+- **会话禁缓存头与会话写回由框架负责**：fpm 下 `session_start()` 经 SAPI 发出的 `Expires` / `Cache-Control: no-store, no-cache, must-revalidate` / `Pragma: no-cache` 三个头，纯 cli 里没人发；现在由 `App::handle()` 在会话激活时补进响应头袋（框架自设过同名的以框架为准），入口不再管。差别只剩 `X-Powered-By: PHP/x.y.z` —— rr 侧不出现，属泄露减少而非功能缺失。
+- **会话在每轮末尾写回**（框架 `App::handle()` 内 `Manager::endRound()`）：worker 里 PHP 没有"每请求关闭"这一步，此前只有 `App::reset()` 在下一轮开头才写回，等于要求"下一个请求恰好落在同一个 worker"。池里 `num_workers > 1` 时上一个请求存的验证码 / CSRF token，下一个请求根本读不到，表现为**图象验证码和 csrf 同时校验不过**（时好时坏）。
+- ⚠️ **上面两条都要求重新 build 过扩展**：`psr-worker.php` 的新版删掉了自己补禁缓存头的那段，若先同步入口、扩展还是旧的，禁缓存头会丢。顺序必须是**先 `zephir generate && zephir build` 装新扩展，再替换 `psr-worker.php`**。
 
 ## 重复执行、停止与启动
 
