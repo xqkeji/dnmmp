@@ -530,6 +530,12 @@ win.bat --tag mysql=8.0 --tag nginx=1.27
 - `--backup-data`（Windows：`backup-data`）：重建前把 `data/` 整目录复制到 `data.backup-<时间戳>/`（可选，数据量大时耗时）。升坏时：停止容器 → 把备份目录恢复为 `data/` → `--tag` 钉回旧版重跑。
 - 未备份时先试 `--tag mysql=<旧版>` 直接回退；若新版已改写数据格式则可能无法启动，只能恢复备份——所以提醒里建议担心就先备份。
 
+## 发布与 CHANGELOG
+
+- 发布走 `bin/release.sh`：按提交记录生成 `CHANGELOG.md` 的版本段落 → 同步递增 `VERSION` → 提交 → 打标签 → 推送，一条命令完成。不带参数即在最近标签上 patch +1（`2.9.10` → `2.9.11`）；`--dry-run` 只打印段落，`--regen` 按全部历史标签重建整份文件。
+- git 没有 pre-tag 钩子，能在建标签前中止的只有 reference-transaction（git>=2.34）。`.githooks/reference-transaction` 用的就是它：手工 `git tag 2.9.11` 时，被标提交的 `CHANGELOG.md` 里没有 `## 2.9.11` 段落就拒绝，提示改跑 `bin/release.sh 2.9.11`。脚本首次运行会自动 `git config core.hooksPath .githooks`。
+- 提交标题的头一句就是 changelog 正文，写成「主题：做了什么；为什么」，`feat`/`fix`/`docs` 前缀会自动分组。
+
 ## 常见问题
 
 **镜像拉取失败**：脚本首次安装 Docker 时会写入 `/etc/docker/daemon.json` 配置镜像加速（`https://docker.m.daocloud.io`）；已存在该文件时保留原配置不动。该加速站会代理并缓存 Docker Hub 上游，`xqkeji/xqkeji` 也能经它拉取（已实测：manifest 与全部 blob 均返回 200）。拉取失败脚本会自动重试一次；仍失败但本地已有该镜像时用本地镜像继续（有警告，可能不是最新版），本地也没有才报错。若拉取仍失败，多为网络中断（表现为 `unexpected EOF`），重跑脚本即可；也可换成其它可用的 `registry-mirrors`，改完 `systemctl restart docker` 再重跑。

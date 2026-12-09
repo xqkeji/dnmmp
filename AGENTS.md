@@ -119,9 +119,11 @@
 
 ## 9. 发布与提交约定
 
-- 版本号在根 `VERSION` 文件，改代码同一次提交里一起递增。
+- 发布走 `bin/release.sh`（一条命令：写 `CHANGELOG.md` 段落 → 提交 → 打标签 → 推送）；不带参数即在最近标签上 patch +1，`--dry-run` 只看段落，`--regen` 按全部历史标签重建整份 CHANGELOG。
+- 版本号在根 `VERSION` 文件，脚本会同步递增它并纳入发布提交；手工改代码时也在同一次提交里递增。
 - 标签：**无 `v` 前缀的附注标签**（`2.9.8` 这种），中文说明；标签名不带 `-php` 之类后缀。
-- 提交信息用中文，先说做了什么再说为什么；`feat(new): …` / `fix: …` 前缀照现有历史。
+- `CHANGELOG.md` 的版本段落由提交标题生成，所以提交信息先说做了什么再说为什么；`feat(new): …` / `fix: …` 前缀照现有历史，脚本据此分组（feat→新增、fix→修复、docs→文档）。
+- 手工 `git tag` 会被 `.githooks/reference-transaction` 拦住（git 没有 pre-tag 钩子，能在建标签前中止的只有它）：被标提交的 `CHANGELOG.md` 里没有该版本段落就拒绝，改用 `bin/release.sh` 即可。钩子由 `core.hooksPath=.githooks` 启用，`bin/release.sh` 首次运行自动设置。
 - 推送前先 `git status` 核对不要把 `data/`、`backup/`、`etc/nginx/ssl/` 等本地产物带进去；发布后核对远端标签与 `VERSION` 一致。
 
 ## 10. 外部依赖（本仓库看不到、但决定行为的地方）

@@ -35,3 +35,5 @@ log/php/*
 # 用户代码目录（保留 .gitkeep 占位）
 code/*
 !code/.gitkeep
+# 发布脚本（bin/* 默认被忽略，这个要入库）
+!bin/release.sh
