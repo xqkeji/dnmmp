@@ -30,7 +30,8 @@
 #               不加后缀——它自己的默认值就是 目录名_db，保持一致）
 #   MONGO_HOST 覆盖 mongo 地址，如 192.168.1.20:27017（端口跟着它走，覆盖 MONGO_PORT）
 #   NEW_DRY_RUN=1 只打印将要执行的命令，不创建任何东西
-#   ADD_SITE_BACKEND=fpm|rr、ADD_SITE_DOMAIN 透传给 add-site.sh，语义与它一致
+#   ADD_SITE_BACKEND=fpm|rr、ADD_SITE_DOMAIN 透传给 add-site.sh，语义与它一致；
+#               后端这题 new.sh 会先问（rr 要多跑一次容器内装依赖），问过就不再重复
 #
 # rr 后端一站一容器，且要求项目根有 psr-worker.php / .rr.yaml / vendor/；骨架自带前两个，
 # 依赖必须在容器里装（宿主机平台不同），所以 rr 时先装依赖再登记，否则 add-site.sh 拦下。
@@ -50,15 +51,30 @@ info() { printf '\033[32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[警告]\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[31m[错误]\033[0m %s\n' "$*" >&2; exit 1; }
 
-case "$BACKEND" in
-    fpm | rr) ;;
-    *) die "ADD_SITE_BACKEND 只能是 fpm 或 rr，当前是：$BACKEND" ;;
-esac
+# 交互选后端，文案与 bin/add-site.sh 那一问完全一致。做成函数是因为提问要放到
+# 建项目之前：rr 分支后面还多一次容器内 composer install，问晚了就来不及了。
+pick_backend() {
+    if [ -z "${ADD_SITE_BACKEND:-}" ]; then
+        if [ -t 0 ]; then
+            read -r -p "PHP 后端 [fpm/rr]（回车用 fpm；rr 要求项目根有 psr-worker.php 与 .rr.yaml，一站一容器）: " BACKEND || true
+            BACKEND=${BACKEND:-fpm}
+        else
+            info "非交互环境，使用默认后端 fpm"
+        fi
+    fi
+    BACKEND=$(printf '%s' "$BACKEND" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    case "$BACKEND" in
+        fpm | rr) ;;
+        *) die "PHP 后端只能是 fpm 或 rr（交互输入或 ADD_SITE_BACKEND），当前是：$BACKEND" ;;
+    esac
+}
 
 usage() {
     cat <<EOF
 用法：./new.sh <name> [project-dir]
-      在 php 容器里创建 xqkeji 项目，建完自动登记站点（域名交互选择，回车用 <name>.xqkeji.dev）
+      在 php 容器里创建 xqkeji 项目，建完自动登记站点
+      两问都是交互选择：PHP 后端回车用 fpm（ADD_SITE_BACKEND 可显式指定），
+      域名回车用 <name>.xqkeji.dev
       project-dir 默认 $BASE_DIR/www/<name>，必须放在 www/ 下（容器只挂载了 www）
       例：./new.sh app1
           ./new.sh app1 "$BASE_DIR/www/app1"
@@ -100,6 +116,8 @@ command -v docker >/dev/null 2>&1 || die "未找到 docker 命令：Linux/macOS 
 docker info >/dev/null 2>&1 || die "Docker 未运行，请先启动 Docker 再创建项目"
 [ "$(docker inspect -f '{{.State.Running}}' "$PHP_CONTAINER" 2>/dev/null)" = "true" ] || \
     die "容器 $PHP_CONTAINER 没有在运行：先执行 ./start.sh 或 ./install.sh"
+
+pick_backend
 
 # 容器里的 composer 缓存不在 install.sh 的挂载清单里（只挂 www/code/etc/log），所以每次都重新下载包；
 # 有意不加缓存目录，多一个数据卷的收益不值得那份复杂度。
@@ -206,7 +224,7 @@ docker exec -i $PHP_CONTAINER composer create-project $PACKAGE $CONTAINER_DIR
 #   ${MONGO_PASS:-<mongo 容器 env 里的密码>}
 EOF
     [ "$BACKEND" = rr ] && echo "docker exec $PHP_CONTAINER composer install -d $CONTAINER_DIR --no-interaction"
-    echo "$BASE_DIR/bin/add-site.sh $NAME $PROJ"
+    echo "ADD_SITE_BACKEND=$BACKEND $BASE_DIR/bin/add-site.sh $NAME $PROJ"
     exit 0
 fi
 
@@ -219,7 +237,8 @@ if [ "$BACKEND" = rr ]; then
 fi
 
 info "登记站点"
-"$BASE_DIR/bin/add-site.sh" "$NAME" "$PROJ"
+# 显式把选定的后端交下去，否则 add-site.sh 会再问一遍
+ADD_SITE_BACKEND="$BACKEND" "$BASE_DIR/bin/add-site.sh" "$NAME" "$PROJ"
 
 cat <<EOF
 

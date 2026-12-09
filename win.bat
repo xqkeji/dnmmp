@@ -749,16 +749,17 @@ if defined NESTED (
   set "MSG=[警告] 项目放在 www\default 下面（!REL!）：默认站点的 root 就是 /home/www/default，同一份代码还能从 https://127.0.0.1/!SUB!/ 访问到；约定是放在 %BASE%\www\%NAME%"
   echo !MSG!
 )
-REM PHP backend, chosen by the same env var as bin/add-site.sh:
-REM   fpm (default) nginx fastcgi_pass -> php-fpm inside the xqkeji container
-REM   rr            nginx proxy_pass   -> a per-site RoadRunner container named rr-<site>
+REM PHP backend, interactive choice with the same env-var override as bin/add-site.sh:
+REM   fpm (default, Enter)  nginx fastcgi_pass -> php-fpm inside the xqkeji container
+REM   rr                    nginx proxy_pass   -> a per-site RoadRunner container named rr-<site>
 REM One rr process can only serve one site: RR registers the http plugin exactly
 REM once, its Init() reads a single "http" config section, and the endure container
 REM has no named-instance mechanism, so an "http.<name>:" key is never parsed.
 REM So rr means one container per site, created lazily right below.
-set "BACKEND=fpm"
-if defined ADD_SITE_BACKEND set "BACKEND=%ADD_SITE_BACKEND%"
-if not "!BACKEND!"=="fpm" if not "!BACKEND!"=="rr" goto :site_bad_backend
+REM :site_pick_backend owns the choice: env override first, prompt when nothing was
+REM pinned, then normalize (Enter / redirected stdin -> fpm).
+call :site_pick_backend
+if errorlevel 1 goto :site_bad_backend
 if not defined RR_IMAGE set "RR_IMAGE=xqkeji/rr-xqkeji"
 set "RR_CREATED="
 set "RR_IP="
@@ -1257,14 +1258,35 @@ set "MSG=用法：win.bat site <name> [project-dir]"
 echo !MSG!
 set "MSG=      域名交互选择：默认 <name>.xqkeji.dev（本地证书 + hosts），其它域名用 ACME 自动签发 Let's Encrypt 证书（需公网 DNS 与 80 端口）"
 echo !MSG!
-set "MSG=      PHP 后端用环境变量选：set ADD_SITE_BACKEND=rr 走本站点独立的 RoadRunner 容器（默认 fpm，即 nginx 反代 xqkeji 容器的 php-fpm）"
+set "MSG=      PHP 后端交互选择（回车用 fpm，即 nginx 反代 xqkeji 容器的 php-fpm）；非交互环境不提问，用 set ADD_SITE_BACKEND=rr 显式选本站点独立的 RoadRunner 容器"
 echo !MSG!
 exit /b 1
 REM ---- keep the lines above this label 100% ASCII (see :add_site).
 REM ----
 REM ----
+:site_pick_backend
+set "BACKEND=fpm"
+if defined ADD_SITE_BACKEND set "BACKEND=%ADD_SITE_BACKEND%"
+REM Prompt only when the environment pinned nothing. Redirected stdin makes set /p
+REM return at once leaving BACKEND empty, and the normalizer below turns that back
+REM into fpm -- the equivalent of the sh [ -t 0 ] guard in bin/add-site.sh.
+if not defined ADD_SITE_BACKEND (
+  set "MSG=PHP 后端 [fpm/rr]（回车用 fpm；rr 要求项目根有 psr-worker.php 与 .rr.yaml，一站一容器）："
+  echo !MSG!
+  set "BACKEND="
+  set /p "BACKEND=> "
+)
+REM Trim whitespace + lowercase via PowerShell (same effect as the sh tr), empty -> fpm.
+set "AS_BACKEND_IN=!BACKEND!"
+set "BACKEND="
+for /f "delims=" %%b in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "$b=($env:AS_BACKEND_IN -replace '\s','').ToLower(); if($b){$b}else{'fpm'}"') do set "BACKEND=%%b"
+if not "!BACKEND!"=="fpm" if not "!BACKEND!"=="rr" exit /b 1
+exit /b 0
+REM ---- keep the lines above this label 100% ASCII (see :add_site).
+REM ----
+REM ----
 :site_bad_backend
-set "MSG=[错误] ADD_SITE_BACKEND 只能是 fpm 或 rr，当前是：%BACKEND%"
+set "MSG=[错误] PHP 后端只能是 fpm 或 rr（交互输入或 ADD_SITE_BACKEND），当前是：%BACKEND%"
 echo !MSG!
 exit /b 1
 REM ---- keep the lines above this label 100% ASCII (see :add_site).
@@ -1362,9 +1384,10 @@ if defined NEW_PACKAGE set "PACKAGE=!NEW_PACKAGE!"
 set "DB_NAME=%NAME%_db"
 if defined NEW_DB set "DB_NAME=!NEW_DB!"
 if not defined MONGO_PORT set "MONGO_PORT=27017"
-set "BACKEND=fpm"
-if defined ADD_SITE_BACKEND set "BACKEND=!ADD_SITE_BACKEND!"
-if not "!BACKEND!"=="fpm" if not "!BACKEND!"=="rr" goto :site_bad_backend
+REM Backend before the heavy work: the rr branch runs one extra composer install
+REM inside the container. Same subroutine as :add_site, so the wording matches.
+call :site_pick_backend
+if errorlevel 1 goto :site_bad_backend
 mkdir "%PROJ%" >nul 2>&1
 set "HAS_FILE="
 for /f "delims=" %%f in ('dir /a /b /s "%PROJ%" 2^>nul') do set "HAS_FILE=1"
@@ -1416,6 +1439,8 @@ if errorlevel 1 goto :new_deps_failed
 :new_site
 set "MSG=登记站点"
 echo !MSG!
+REM Hand the chosen backend down; otherwise :add_site would ask the same question again.
+set "ADD_SITE_BACKEND=!BACKEND!"
 call :add_site site "!NAME!" "!PROJ!"
 if errorlevel 1 goto :new_failed
 echo ==============================================================
@@ -1510,7 +1535,9 @@ echo   !NEW_A3!
 echo   !NEW_A4!
 echo   !NEW_A5!
 if "!BACKEND!"=="rr" echo docker exec xqkeji composer install -d !CONTAINER_DIR! --no-interaction
-echo win.bat site !NAME! "!PROJ!"
+REM The backend is already decided above, so the printed command pins it: running
+REM it verbatim must not ask the question a second time.
+echo set ADD_SITE_BACKEND=!BACKEND! ^& win.bat site !NAME! "!PROJ!"
 del "!NEW_ANS!" >nul 2>&1
 exit /b 0
 :new_usage
@@ -1522,7 +1549,7 @@ set "MSG=      project-dir 默认 %BASE%\www\<name>，必须放在 www\ 下（�
 echo !MSG!
 set "MSG=      例：win.bat new app1"
 echo !MSG!
-set "MSG=      set ADD_SITE_BACKEND=rr 用本站点独立的 RoadRunner 容器；NEW_DB 改库名（默认 <name>_db）；NEW_DRY_RUN=1 只看命令"
+set "MSG=      PHP 后端交互选择（回车 fpm），set ADD_SITE_BACKEND=rr 直接指定本站点独立的 RoadRunner 容器；NEW_DB 改库名（默认 <name>_db）；NEW_DRY_RUN=1 只看命令"
 echo !MSG!
 exit /b 1
 REM ---- keep the lines above this label 100% ASCII (see :add_site).

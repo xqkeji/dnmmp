@@ -45,7 +45,7 @@
 |---|---|---|
 | `install.sh` / `win.bat` | 拉镜像、建网络、`docker rm -f` 四个固定容器后重建，并调 `ssl.sh` | 幂等；`data/` 与 `www/` 不动，**rr-\* 站点容器不在重建清单里** |
 | `start.sh` / `stop.sh` / `win.bat start\|stop` | 按网络上存在的容器启停，会枚举 `rr-*` 补齐 | 幂等 |
-| `new.sh <name>` / `win.bat new <name>` | 容器里 `composer create-project` + 自动喂 mongo 五问 + 调 `add-site.sh` | 项目目录非空即报错退出 |
+| `new.sh <name>` / `win.bat new <name>` | 容器里 `composer create-project` + 自动喂 mongo 五问 + 调 `add-site.sh`；后端在建项目之前就问（rr 多一步容器内装依赖） | 项目目录非空即报错退出 |
 | `bin/add-site.sh <name> [dir]` / `win.bat site` | 生成 `etc/nginx/conf.d/<name>.conf`、`nginx -t`、reload、写 hosts | 配置已存在不覆盖；域名被占用不抢 |
 | `ssl.sh` | mkcert 优先、openssl 兜底签本地证书 → `etc/nginx/ssl/local.pem` | `FORCE=1` 才覆盖已有证书 |
 | `db.sh backup\|import <file>` / `win.bat backup\|import` | 容器内 `mysqldump\|gzip`、`mongodump --archive --gzip` → `backup/YYYY-MM/` | 导入是**整库覆盖**（mongo 带 `--drop`） |
@@ -68,7 +68,7 @@
 
 | 变量 | 读取方 | 默认 | 说明 |
 |---|---|---|---|
-| `ADD_SITE_BACKEND` | add-site.sh / win.bat site / new.sh | `fpm` | `fpm` \| `rr`，其它值直接报错 |
+| `ADD_SITE_BACKEND` | add-site.sh / win.bat site / new.sh | `fpm` | `fpm` \| `rr`，其它值直接报错；不设且有终端时**交互问一次**（回车 fpm），非交互不提问 |
 | `ADD_SITE_DOMAIN` | 同上 | 空 | 显式指定域名，跳过交互提问 |
 | `ADD_SITE_HOSTS` / `HOSTS_FILE` | win.bat / add-site.sh | 系统 hosts | 测试用覆盖 |
 | `NEW_PACKAGE` | new.sh | `xqkeji/fast-admin` | 骨架包名与版本约束（预发布版写全 `包:1.2.0-beta1`） |
@@ -86,7 +86,7 @@
 - 项目一律 `www/<name>/`，nginx root 是 `www/<name>/www`。**不要把项目放进 `www/default/`**：默认站点（`server_name _`）的 root 就是 `/home/www/default`，同一份代码会多一条任何人都能走到的入口。
 - 站点登记/建站脚本必须在**宿主机**跑，容器里跑看不到 `bin/` 与 `hosts`。
 - `etc/nginx/conf.d/default.conf` 不要动：它带 `default_server`，兜住所有未登记域名。新站点靠 `server_name` 精确匹配分流（conf.d 按字母序加载）。
-- rr 后端是**一站一容器**：RR 的 http 插件只注册一个实例，`psr-worker.php` 用进程级 `APP_ROOT` 定位项目，隔离粒度是进程不是请求。想多站点共用一个 rr 的改法不成立。
+- rr 后端是**一站一容器**：一个 rr 进程只有一个 http pool（上游 http 插件的 schema 顶层无 `vhosts` 且 `additionalProperties:false`，`plugin.go` 全进程单池），`psr-worker.php` 用进程级 `APP_ROOT` 定位项目，隔离粒度是进程不是请求。**多站点共用一个 rr 进程不成立**；一个容器里跑 N 个 rr 进程技术上可行（发行版内置 service 插件），但不采纳——骨架 `.rr.yaml` 把 `http.address` 钉 `0.0.0.0:8080`、`server.command`/`uploads.dir` 钉 `/var/www/html`，同容器要先改骨架，且改中央配置得重启容器、连累其它 rr 站点。
 - rr 站点的前置文件（`psr-worker.php`、`.rr.yaml`）属于**项目本身**（随 create-project 落地），依赖必须在容器里装（宿主平台不同）；`add-site.sh` 会拦住缺 `vendor/autoload.php` 的情况。
 - 公网域名（非 `*.xqkeji.dev`）前提：DNS 已指本机公网 IP、80 端口公网可达、nginx 容器有 `modules-enabled` 与 `data/nginx/acme` 挂载（旧部署缺挂载会被 `check_acme_mounts` 拦住，需重跑 `install.sh`）。
 - 别提交：`etc/nginx/ssl/`、`etc/nginx/modules-enabled/`、`data/`、`backup/`、`.upgrade-backup/`、`data.backup-*/`、`code/*` 与 `bin/*`（`.gitignore` 里 `bin/*` 用通配是为排除 mkcert/rclone 二进制，`add-site.sh` 与 `upgrade.ps1` 靠 `!` 例外入库）。

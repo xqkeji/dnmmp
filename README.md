@@ -182,7 +182,7 @@ dnmmp 目录需在 Docker Desktop 的共享盘里（WSL2 后端默认共享所�
 
 MySQL 是可选组件：安装时确认跳过就没有 mysql 容器，其余服务不受影响；`data/mysql` 里的旧数据始终保留。
 
-nginx 默认通过 `fastcgi_pass 172.0.0.10:9000` 把 PHP 请求转给 xqkeji 容器（见 `etc/nginx/conf.d/default.conf`）；用 `ADD_SITE_BACKEND=rr` 登记的站点改成 `proxy_pass` 到该站点自己的 `rr-<站点>` 容器，见「新增站点 → PHP 后端」。
+nginx 默认通过 `fastcgi_pass 172.0.0.10:9000` 把 PHP 请求转给 xqkeji 容器（见 `etc/nginx/conf.d/default.conf`）；登记站点时选了 rr（或 `ADD_SITE_BACKEND=rr`）的改成 `proxy_pass` 到该站点自己的 `rr-<站点>` 容器，见「新增站点 → PHP 后端」。
 
 | 目录 | 用途 | 容器内路径 |
 | --- | --- | --- |
@@ -314,20 +314,24 @@ fast-admin 用 `composer create-project` 建项目时会自动向上找到并执
 
 ### PHP 后端：fpm（默认）与 rr（RoadRunner 常驻）
 
-`add-site.sh` / `win.bat site` 的 PHP 后端可选，环境变量 `ADD_SITE_BACKEND` 决定，**不传就是 fpm，行为与旧版一致**（两个平台的生成结果都实测比对过：与改动前的脚本输出只差一行 `# PHP backend: fpm` 注释）：
+`add-site.sh` / `win.bat site` 的 PHP 后端**交互选择**，回车即 fpm，**行为与旧版一致**（两个平台的生成结果都实测比对过：与改动前的脚本输出只差一行 `# PHP backend: fpm` 注释）；`ADD_SITE_BACKEND` 显式指定时不发问，非交互环境（钩子、管道）也不发问、直接 fpm：
 
 ```bash
-ADD_SITE_BACKEND=rr ./bin/add-site.sh crm      # Linux / macOS
+./bin/add-site.sh crm                            # Linux / macOS：会问一次「PHP 后端 [fpm/rr]」
+ADD_SITE_BACKEND=rr ./bin/add-site.sh crm        # 跳过提问直接 rr
 ```
 
 ```bat
-set ADD_SITE_BACKEND=rr
-win.bat site crm                               # Windows
+win.bat site crm                                 # Windows：同样问一次
+set ADD_SITE_BACKEND=rr&& win.bat site crm       # 跳过提问直接 rr
 ```
+
+`new.sh` / `win.bat new` 把这一问放在**建项目之前**（rr 分支要多跑一次容器内 `composer install`），选完的结果会透传给登记步骤，不会问第二遍。
 
 rr 与 fpm 的差别只有 nginx 那个 `location ~ \.php` 指向哪里：fpm 是 `fastcgi_pass 172.0.0.10:9000`（共用 xqkeji 容器），rr 是 `proxy_pass http://172.0.0.<n>:8080`（本站点自己的容器）。**静态文件仍由 nginx 发**，`asset/`、`upload/` 禁止执行 PHP 的规则、证书、hosts、ACME 逻辑全部共用。
 
-- **一站一容器**：RoadRunner 3.3.2 没有具名插件实例——`container/plugins.go` 只把 http 插件注册一次，插件 `Init()` 只读 `http` 这一个配置段，官方 63 KB 的配置样例里也没有任何带点的插件实例键。所以一个 rr 进程只能有一个 http pool、只能服务一个站点；容器名 `rr-<站点>`，由 `add-site.sh` 按需创建，`install.sh` 不管它（没 rr 站点就不占那几百 MB）。
+- **一站一容器**：RoadRunner 3.3.2 没有具名插件实例——`container/plugins.go` 只把 http 插件注册一次，插件 `Init()` 只读 `http` 这一个配置段，官方 63 KB 的配置样例里也没有任何带点的插件实例键。上游 http 插件的配置 schema 顶层键也没有 `vhosts`（且 `additionalProperties: false`），`plugin.go` 里整个进程只有一个 `p.pool`（注释原文 "Pool which attached to all servers"），仓库全树没有任何 vhost 相关文件——**一个 rr 进程只能有一个 http pool、只能服务一个站点**。
+  一个容器里跑 N 个 rr 进程并非不行（标准发行版编译进了 service 插件，`roadrunner-server/service` 的 schema 支持 `service.<名>.command` 起多个受监督进程），但不采纳：站点 `.rr.yaml` 把 `http.address` 钉在 `0.0.0.0:8080`、把 `server.command` 与 `uploads.dir` 钉在 `/var/www/html`，同容器里第二份直接端口撞车、路径也各自要改成与挂载点无关；再改中央配置还要重启容器，会让无关 rr 站点跟着断一次。容器名 `rr-<站点>`，由 `add-site.sh` 按需创建，`install.sh` 不管它（没 rr 站点就不占那几百 MB）。
 - **前置条件**（缺任一直接被脚本拦下）：站点根有 `psr-worker.php` 和 `.rr.yaml`（`xqkeji/fast-admin` 骨架自带，随 `composer create-project` 落到项目根）、`vendor/autoload.php` 已存在。依赖要在容器里装：`docker exec xqkeji composer install -d /home/www/<站点>`。
 - **容器**：镜像默认 `xqkeji/rr-xqkeji`（`RR_IMAGE` 可覆盖），站点根挂到 `/var/www/html`——正好是镜像 `CMD rr serve -c /var/www/html/.rr.yaml` 的路径。其余挂载与 xqkeji（fpm）容器逐条对齐（`code/` → `/home/code`、`etc/php/php.ini`、`log/php` → `/home/log`）：rr-xqkeji 就是 xqkeji 镜像加一层 rr 二进制，两套后端看到的目录不该有差别；静态文件仍由 nginx 发，所以 rr 容器不挂 `www/`。地址在 `172.0.0.11`–`172.0.0.250` 里挑第一个空闲的（172.0.0.2 是 nginx、10 是 xqkeji、100 是 mongo、200 是 mysql）；已有 `rr-<站点>` 就复用它的地址，重跑不换 IP。只监听容器网段，不发布宿主机端口。
 - **配置回滚**：`nginx -t` 不通过时，本次新建的 conf 与 rr 容器一起删掉，不留一个没人反代的常驻进程。

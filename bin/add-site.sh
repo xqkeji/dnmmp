@@ -51,12 +51,9 @@ ISSUER_CONF="$CONF_DIR/acme-issuer.conf"
 CREATED_FILES=()
 # 与 install.sh 的 IP_PHP 一致；nginx 容器通过它连 php-fpm
 FASTCGI_PASS=172.0.0.10:9000
-# PHP 后端：fpm（默认，原行为）/ rr（本站点一个 RoadRunner 容器）
+# PHP 后端：fpm（默认，原行为）/ rr（本站点一个 RoadRunner 容器）。
+# 环境变量取值在这里，交互提问放在站点名与项目目录校验之后。
 BACKEND=${ADD_SITE_BACKEND:-fpm}
-case "$BACKEND" in
-    fpm | rr) ;;
-    *) die "ADD_SITE_BACKEND 只能是 fpm 或 rr，当前是：$BACKEND" ;;
-esac
 # rr 容器：镜像名/端口/起始分配 IP。172.0.0.10 是 xqkeji(php-fpm)、2 是 nginx、
 # 100 是 mongo、200 是 mysql，站点级 rr 从 11 往后找第一个没被占用的地址。
 RR_IMAGE=${RR_IMAGE:-xqkeji/rr-xqkeji}
@@ -76,8 +73,8 @@ usage() {
 用法：./bin/add-site.sh <name> [project-dir]
       域名交互选择：默认 <name>.${DOMAIN_SUFFIX}（本地证书 + hosts），
       其它域名用 ACME 模块自动签发 Let's Encrypt 证书（需公网 DNS 与 80 端口）
-      PHP 后端用环境变量选：ADD_SITE_BACKEND=rr 走本站点独立的 RoadRunner 容器
-      （默认 fpm，即 nginx 反代 xqkeji 容器的 php-fpm）
+      PHP 后端交互选择（回车用 fpm，即 nginx 反代 xqkeji 容器的 php-fpm）；
+      非交互环境不提问，用环境变量 ADD_SITE_BACKEND=rr 显式选 RoadRunner 容器
       例：./bin/add-site.sh crm
           ./bin/add-site.sh crm "$BASE_DIR/www/crm"
           ADD_SITE_BACKEND=rr ./bin/add-site.sh crm
@@ -106,6 +103,25 @@ CONTAINER_ROOT="/home/www/$REL/www"
 # 项目放在它下面等于同一份代码又多一条任何人都能走到的入口（https://127.0.0.1/<子路径>/...）。
 case "$REL" in
     default/*) warn "项目放在 www/default 下面（$REL）：默认站点（server_name _）的 root 就是它，同一份代码还能从 https://127.0.0.1/${REL#default/}/ 访问到；约定是放在 $BASE_DIR/www/$NAME" ;;
+esac
+
+# ---- PHP 后端选择 ----
+# 与域名那一问同形的三段式：ADD_SITE_BACKEND 显式指定优先，有终端才提问，
+# 非交互（钩子/管道）不提问直接用默认 fpm。
+if [ -z "${ADD_SITE_BACKEND:-}" ]; then
+    if [ -t 0 ]; then
+        # read 在 EOF 时返回非零且把变量置空，所以失败也要走后面的默认值
+        read -r -p "PHP 后端 [fpm/rr]（回车用 fpm；rr 要求项目根有 psr-worker.php 与 .rr.yaml，一站一容器）: " BACKEND || true
+        BACKEND=${BACKEND:-fpm}
+    else
+        info "非交互环境，使用默认后端 fpm"
+    fi
+fi
+# 空格与大小写照域名那一问的收法，"RR " 不该当成非法输入
+BACKEND=$(printf '%s' "$BACKEND" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+case "$BACKEND" in
+    fpm | rr) ;;
+    *) die "PHP 后端只能是 fpm 或 rr（交互输入或 ADD_SITE_BACKEND），当前是：$BACKEND" ;;
 esac
 
 # ---- rr 后端：项目自检 + 站点容器 ----
