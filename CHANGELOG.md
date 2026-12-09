@@ -7,7 +7,7 @@
 
 ### 新增
 
-- PHP 后端改为交互选择（回车 fpm (`a1a1ada`)
+- PHP 后端改为交互选择（回车 fpm；ADD_SITE_BACKEND 显式指定或非交互 stdin 则跳过提问），new.sh/win.bat new 在建项目前问一次并透传给登记步骤 (`a1a1ada`)
 
 ## 2.9.9 - 2026-12-08
 
@@ -42,7 +42,7 @@
 
 ### 其他
 
-- security: nginx 站点补齐 asset/upload 目录禁执行 PHP (`4aab8f8`)
+- nginx 站点补齐 asset/upload 目录禁执行 PHP (`4aab8f8`)
 
 ## 2.9.4 - 2026-11-30
 
@@ -91,7 +91,7 @@
 
 ### 新增
 
-- 新增站点支持公网域名（nginx ACME 模块自动签发 Let's Encrypt 证书）：add-site.sh / win.bat site 站点域名改为交互询问（回车默认 <name>.xqkeji.dev 走 mkcert 本地证书+hosts 行为不变，其它域名走 ACME 自动签发并续期… (`849021b`)
+- 新增站点支持公网域名（nginx ACME 模块自动签发 Let's Encrypt 证书）：add-site.sh / win.bat site 站点域名改为交互询问… (`849021b`)
 
 ## 2.7.0 - 2026-11-19
 
@@ -117,7 +117,7 @@
 
 ### 新增
 
-- 新增 add-site.sh 与 win.bat site 子命令：一条命令登记一个本地站点，生成 etc/nginx/conf.d/<name>.conf（443 ssl、server_name <name>.xqkeji.dev、error_log /home/log/<name>.log… (`53a4cbd`)
+- 新增 add-site.sh 与 win.bat site 子命令：一条命令登记一个本地站点… (`53a4cbd`)
 
 ### 其他
 
